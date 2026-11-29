@@ -250,6 +250,44 @@ describe("cost: one read in flight, one chained", () => {
   });
 });
 
+// CODEX 0.106.0 PASS 24: an empty final of a run already visible observed during a read — its
+// recovery stops short of reading; the terminal still gets the read after.
+describe("an empty final of a visible run observed during a read", () => {
+  it("reaches an apply", async () => {
+    const r = rig({ replies: [page("c:1", [assistantRow("e1", 1, "run-v")])] });
+    r.shadow.configure({});
+    await flush(r.shadow);
+    r.hold(true);
+    r.shadow.noteAck("ok");
+    await new Promise((res) => setTimeout(res, 0));
+    r.shadow.observeFrame(chatFrame({ runId: "run-v", state: "final" }));
+    r.hold(false);
+    await flush(r.shadow);
+    expect(r.applies.flatMap((a) => a.terminals.map((t) => t.runId))).toContain("run-v");
+  });
+});
+
+// CODEX 0.106.0 PASS 23: a terminal observed while a read is in flight may come after rows that
+// read does not hold — it rides the NEXT read, never the one already left.
+describe("a terminal observed during a read", () => {
+  it("is carried by the read after it, not by the read in flight", async () => {
+    const r = rig({ replies: [page("c:1")] });
+    r.shadow.configure({});
+    await flush(r.shadow);
+    r.hold(true);
+    r.shadow.noteAck("ok");
+    await new Promise((res) => setTimeout(res, 0));
+    const before = r.reads.length;
+    r.shadow.observeFrame(chatFrame({ runId: "late", state: "error" }));
+    r.hold(false);
+    await flush(r.shadow);
+    expect(r.reads.length).toBe(before + 1);
+    const withTerminals = r.applies.map((a) => a.terminals.map((t) => t.runId));
+    expect(withTerminals.at(-2)).toEqual([]);
+    expect(withTerminals.at(-1)).toEqual(["late"]);
+  });
+});
+
 describe("resets and failures", () => {
   it("a `reset` is recorded, the cursor dropped, and a fresh tail page read in the SAME read", async () => {
     const r = rig({ replies: [page("c:1"), { kind: "reset" }, page("c:9", [assistantRow("e1", 1, "r")])] });

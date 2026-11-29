@@ -74,6 +74,8 @@ interface ChatBaseline {
   textBytes?: number;
   /** Ordering memory (see `staleOrRepeated`). */
   lastSeq?: number;
+  /** The cumulative replacements applied at `lastSeq` (`SeqMemory.replacedAtSeq`). */
+  replacedAtSeq?: string[];
   lastAppendKey?: string;
   lastOut?: ProjectedFrame;
 }
@@ -108,7 +110,14 @@ interface AssistantBaseline {
  *   - a cumulative frame is passed as received (the reader decides, as before);
  *   - an append that cannot be placed (older seq, or the same seq with other content) is
  *     withheld like a missing baseline, and the in-flight text is re-read. */
-type SeqMemory = { lastSeq?: number; lastAppendKey?: string; lastOut?: ProjectedFrame };
+type SeqMemory = {
+  lastSeq?: number;
+  lastAppendKey?: string;
+  lastOut?: ProjectedFrame;
+  /** The cumulative replacements applied at `lastSeq` (their message, as JSON): a verbatim copy
+   *  of one is a retransmission and moves nothing (codex 0.106.0 pass 39). */
+  replacedAtSeq?: string[];
+};
 
 function staleOrRepeated(
   previous: SeqMemory | undefined,
@@ -117,8 +126,18 @@ function staleOrRepeated(
   appendKey: string,
   withheld: () => ProjectedFrame,
   frame: GatewayFrame,
+  /** A `replace` carrying its text: from 2026.10.33 a withdrawal reuses the run's last seq
+   *  (src/gateway/server-chat-transcript-publication.ts:228), so one at the SAME seq is the
+   *  stream now — it moves the baseline, or a later append lands on the withdrawn text
+   *  (codex 0.106.0 pass 33). */
+  replaceAtSeq = false,
+  /** The replacement's message as JSON (`replacedAtSeq`). */
+  messageKey?: string,
 ): ProjectedFrame | null {
   if (seq === undefined || previous?.lastSeq === undefined || seq > previous.lastSeq) return null;
+  if (cumulative && replaceAtSeq && seq === previous.lastSeq && !(messageKey !== undefined && (previous.replacedAtSeq ?? []).includes(messageKey))) {
+    return null;
+  }
   if (cumulative) return { frame, gap: null, addedBytes: 0 };
   if (seq === previous.lastSeq && previous.lastAppendKey === appendKey && previous.lastOut) {
     // The queue already holds this frame's text: nothing new to weigh.
@@ -249,6 +268,8 @@ export class LiveTextBaselines {
       appendKey,
       withheldChat,
       frame,
+      payload.replace === true,
+      payload.message !== undefined ? JSON.stringify(payload.message) : undefined,
     );
     if (ordered !== null) return ordered;
     const message = mergeChatStreamMessage(
@@ -265,11 +286,16 @@ export class LiveTextBaselines {
       return withheldChat();
     }
     if (payload.message !== undefined) {
+      const key = JSON.stringify(payload.message);
+      const sameSeq = seq !== undefined && previous?.lastSeq === seq;
       this.remember(this.chat, runId, {
         sessionKey,
         agentId: payload.agentId,
         message,
         lastSeq: seq ?? previous?.lastSeq,
+        ...(payload.replace === true || sameSeq
+          ? { replacedAtSeq: sameSeq ? [...(previous?.replacedAtSeq ?? []), key].slice(-16) : [key] }
+          : {}),
       });
       return { frame, gap: null, addedBytes: 0 };
     }

@@ -27,6 +27,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import type { SnapshotSource } from "../src/core/snapshot-source.js";
+import type { FinalizeStatus } from "../src/convex-writer.js";
 import {
   LiveTextBaselines,
   mergeChatStreamMessage,
@@ -130,6 +131,12 @@ class GuardedWriter extends RecordingWriter {
     this.history.push(text);
     return super.setSnapshot(messageId, text);
   }
+  // The finalize sets the bubble's text, as Convex's does: in queue mode (2026.10.33) the
+  // terminal's tail is what covers a replacement the socket lost.
+  override async finalize(messageId: string, status: FinalizeStatus, text: string): Promise<void> {
+    await super.finalize(messageId, status, text);
+    this.text.set(messageId, text);
+  }
   get shown(): string {
     return this.current === null ? "" : (this.text.get(this.current) ?? "");
   }
@@ -152,17 +159,11 @@ function messageText(message: unknown): string | undefined {
  *  chat-stream-projection.ts `GatewayChatStreamProjection`). */
 async function replayAgainstControlUi(
   fx: Fixture,
-): Promise<{ writer: GuardedWriter; compared: number; differing: string[]; emptied: number }> {
+): Promise<{ writer: GuardedWriter; compared: number; differing: string[] }> {
   const writer = new GuardedWriter();
   const baselines = new Map<string, unknown>();
   const differing: string[] = [];
   let compared = 0;
-  /** Frames on which the Control UI's STREAM went empty while the bubble kept its text:
-   *  the gateway withdrew a text from the stream (2026.10.33 does so for every text it
-   *  records, and the Control UI then shows it from its durable row). The bubble's one
-   *  carrier is its live text, so it is told by what replaces that text — see
-   *  retired-live-text.test.ts. */
-  let emptied = 0;
   await replay(fx, writer, (frame, index) => {
     if (frame.type !== "event" || frame.event !== "chat") return;
     const payload = frame.payload as Record<string, unknown>;
@@ -174,17 +175,13 @@ async function replayAgainstControlUi(
     const controlUi = messageText(message);
     if (controlUi === undefined) return;
     compared++;
-    if (controlUi === "" && payload.replace === true && writer.shown !== "") {
-      emptied++;
-      return;
-    }
     if (writer.shown !== controlUi) {
       differing.push(
         `frame ${index}: Control UI ${controlUi.length} chars, Atrium ${writer.shown.length}`,
       );
     }
   });
-  return { writer, compared, differing, emptied };
+  return { writer, compared, differing };
 }
 
 describe("F1 — a later item's assistant text is not the bubble", () => {
@@ -205,11 +202,9 @@ describe("F1 — a later item's assistant text is not the bubble", () => {
     const versions = loadCorpus().filter((f) => f.header.scenario === "spawn-chain-merge");
     expect(versions.length).toBeGreaterThan(1);
     for (const fx of versions) {
-      const { writer, differing, emptied } = await replayAgainstControlUi(fx);
+      const { writer, differing } = await replayAgainstControlUi(fx);
       expect(writer.refused, fx.version).toEqual([]);
       expect(differing, fx.version).toEqual([]);
-      // Only 2026.10.33 withdraws recorded text from the stream: once per run here.
-      expect(emptied, fx.version).toBe(fx.version === "2026.10.33" ? 3 : 0);
     }
   });
 
@@ -1055,6 +1050,20 @@ describe("several `message`-tool sends in one turn", () => {
     expect(snaps(n.feed(send("Again.", "call-2", 3), at()))).toEqual([
       { text: "I am sending the two files now.\n\nHere.\n\nAgain.", source: "message_tool" },
     ]);
+  });
+
+  // CODEX 0.106.0 PASS 7: on a gateway whose stream is the tail (2026.10.33), a send is shown
+  // by its own transcript row (a delivery mirror, src/gateway/internal-source-reply-
+  // persistence.ts `persistInternalSourceReply` at v2026.10.33), never added to the stream.
+  it("hand-built, queue mode: a send writes no live text, the run's stream stays as given", () => {
+    const { n, at } = turn();
+    n.setGatewayVersionSource(() => "2026.10.33");
+    expect(snaps(n.feed(send("Sent reply.", "call-1", 1), at()))).toEqual([]);
+    expect(n.text).toBe("");
+    const after = n.feed(chat("Next.", 2), at());
+    expect(after.filter((e) => e.type === "message.snapshot" || e.type === "message.delta").map((e) => (e as { text?: string }).text)).not.toContain(
+      "Sent reply.\n\nNext.",
+    );
   });
 
   it("hand-built: the same tool call seen twice is one send", () => {

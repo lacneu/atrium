@@ -1483,6 +1483,40 @@ describe("compaction abandon must not read as a user stop (live report 2026-07-0
     expect(final?.errorKind ?? null).toBeNull();
   });
 
+  // CODEX 0.106.0 PASS 9: on 2026.10.33 the gateway withdraws the reply it recorded — the
+  // live text is empty, the reply was delivered all the same (its row says so).
+  it.each([
+    ["recorded (the repère names its row)", true, "complete"],
+    ["retracted (no row recorded it)", false, "error"],
+  ])("queue mode: the reply withdrawn whole, then a chat:error after the run ended — %s", (_what, recorded, status) => {
+    const normalizer = newNormalizer();
+    normalizer.setGatewayVersionSource(() => "2026.10.33");
+    normalizer.rowsMarkSource = () => (recorded ? { through: 3, needed: [{ runId: OWN_RUN, seq: 3 }] } : { through: 0, needed: [] });
+    const clock = new Clock();
+    normalizer.beginTurn(clock.now);
+    normalizer.noteRunStarted(OWN_RUN, clock.now);
+    const chat = (extra: Record<string, unknown>) => ({
+      type: "event",
+      event: "chat",
+      payload: { runId: OWN_RUN, sessionKey: SESSION_KEY, state: "delta", ...extra },
+    });
+    normalizer.feed(chat({ message: { role: "assistant", content: [{ type: "text", text: "La réponse complète livrée au user." }] } }), clock.tick());
+    normalizer.feed(chat({ replace: true, message: { role: "assistant", content: [] } }), clock.tick());
+    normalizer.feed(
+      { type: "event", event: "agent", payload: { runId: OWN_RUN, sessionKey: SESSION_KEY, sessionId: "sess-1", stream: "lifecycle", data: { phase: "end" } } },
+      clock.tick(),
+    );
+    const events = normalizer.feed(
+      {
+        type: "event",
+        event: "chat",
+        payload: { runId: OWN_RUN, sessionKey: SESSION_KEY, state: "error", errorMessage: "Context overflow: prompt too large for the model." },
+      },
+      clock.tick(),
+    );
+    expect(events.find((e) => e.type === "run.status")?.status).toBe(status);
+  });
+
   it("a chat:error RIGHT AFTER a delta (mid-generation failure) keeps the honest error card", () => {
     const normalizer = newNormalizer();
     const clock = new Clock();

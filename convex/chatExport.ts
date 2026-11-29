@@ -20,6 +20,7 @@ import { envLabel, formatChatReference } from "./lib/envLabel";
 import { resolveLocale, type Locale } from "./lib/locales";
 import { compareOrder } from "./lib/messageOrder";
 import { isTrashed } from "./lib/trash";
+import { budgetSpent, composeQueueTextFull, newRowsReadBudget, wholeQueueText } from "./lib/liveTail";
 
 // Bounded export: the newest window of the conversation, capped in messages
 // AND characters (attachment pipelines enforce gateway payload caps ~1MiB —
@@ -293,15 +294,32 @@ export const exportByReference = query({
     // finalize — exporting mid-turn must ship that text, not "sans texte"
     // (codex P2). At most one or two live rows per chat.
     const liveText = new Map<string, string>();
+    // ONE rows budget for every composition of this export, live and settled (codex 0.106.0
+    // pass 28): past it, a live bubble gives its live text alone, a settled one its stored copy.
+    const rowsBudget = newRowsReadBudget();
     for (const msg of collected) {
       if (msg.status !== "streaming") continue;
       const live = await ctx.db
         .query("streamingText")
         .withIndex("by_message", (q) => q.eq("messageId", msg._id))
         .first();
-      if (live !== null && live.text.length > 0) {
-        liveText.set(msg._id, live.text);
+      // A queue bubble (lib/liveTail.ts): its rows already shown, then its live text.
+      let said = live?.text;
+      if (live !== null && live.liveTail === true && !budgetSpent(rowsBudget)) {
+        const whole = await composeQueueTextFull(ctx, msg, live.text, rowsBudget);
+        if (whole.complete || !budgetSpent(rowsBudget)) said = whole.text;
       }
+      if (said !== undefined && said.length > 0) {
+        liveText.set(msg._id, said);
+      }
+    }
+
+    // A settled queue bubble's whole answer (lib/liveTail.ts `wholeQueueText`, codex 0.106.0
+    // passes 13-24), within the same budget.
+    for (const msg of collected) {
+      if (msg.liveTail !== true || msg.status === "streaming" || liveText.has(msg._id)) continue;
+      const whole = await wholeQueueText(ctx, msg, rowsBudget);
+      if (whole !== msg.text) liveText.set(msg._id, whole);
     }
 
     // Assemble from the NEWEST end within the char budget; the boundary
@@ -317,7 +335,9 @@ export const exportByReference = query({
       // as-is (codex P2). Emptiness alone is tested on a trimmed copy.
       const raw = streamed ?? msg.text ?? "";
       let text = raw.trim().length === 0 ? L.noText : raw;
-      if (streamed !== undefined) {
+      // Only a reply still being written is in progress: a settled one's whole answer rides the
+      // same map (codex 0.106.0 pass 34).
+      if (streamed !== undefined && msg.status === "streaming") {
         text += `\n\n${L.inProgress}`;
       }
       // Quote-reply context: without it "corrige ceci" is ambiguous to the

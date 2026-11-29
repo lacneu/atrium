@@ -123,6 +123,22 @@ export const MESSAGE_FIELDS_DROPPED: ReadonlyArray<string> = [
   // …and the send that opened a later segment (`runSegment`): placement state of the same
   // source run.
   "segmentSendId",
+  // The queue mode of a live bubble (lib/liveTail.ts): how its text pairs with the SOURCE
+  // deployment's transcript rows, which an archive does not carry; the hold is a text
+  // the terminal kept back for a row that never reached the archive either.
+  "liveTail",
+  "liveRowsSeq",
+  "pendingTail",
+  "pendingRowsThrough",
+  "pendingRowsNeeded",
+  // The settled queue bubble's own text: `text` already carries it, after its rows.
+  "liveTailText",
+  "queueLead",
+  // …and the mark of a bubble that LEFT the queue mode (QUEUE_MAX_TEXT_BYTES): live state of
+  // the source turn, whose `text` is already the whole reply.
+  "liveTailOff",
+  // …and whether its stored text was cut: the archive carries the whole answer instead.
+  "queueTextCut",
   // Correlation with the SOURCE deployment's live run. The fork path excludes
   // the same fields for the same reason: they belong to sessions that are not
   // ours.

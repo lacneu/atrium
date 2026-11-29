@@ -34,6 +34,7 @@ import { clearLiveActivity } from "./lib/liveTurnDifficulty";
 import { traceRegressionSummary } from "./lib/streamTrace";
 import { isWatchdogOrphan, STUCK_STREAM_ERROR_CODE, SWEEP_ERROR_CODE } from "./lib/streamOrphan";
 import { transcriptStoredText } from "./lib/transcriptProjection";
+import { materializeQueueText } from "./lib/liveTail";
 import { noteInterruption } from "./lib/restartRecovery";
 import { chatAllowsInstance } from "./lib/ingestAuthz";
 
@@ -194,6 +195,8 @@ export const reconcileChatStuckStreams = internalMutation({
         error: STUCK_STREAM_ERROR_CODE,
         ...(preserved ? { text: preserved } : {}),
       });
+      // A queue bubble (lib/liveTail.ts): its rows, then the text it showed.
+      if (msg.liveTail === true) await materializeQueueText(ctx, msg._id, preserved || msg.text);
       if (row) {
         await traceRegressionSummary(ctx, row, {
           runId: msg.runId,
@@ -392,6 +395,7 @@ export const reconcileStuckStreams = internalMutation({
         error: STUCK_STREAM_ERROR_CODE,
         ...(preserved ? { text: preserved } : {}),
       });
+      if (msg.liveTail === true) await materializeQueueText(ctx, msg._id, preserved || msg.text);
       await traceRegressionSummary(ctx, row, {
         runId: msg.runId,
         streamStatus: "error",
@@ -502,6 +506,7 @@ async function closeSweptStream(
     error: SWEEP_ERROR_CODE,
     ...(preserved ? { text: preserved } : {}),
   });
+  if (msg.liveTail === true) await materializeQueueText(ctx, msg._id, preserved || msg.text);
   await traceRegressionSummary(ctx, row, {
     runId: msg.runId,
     streamStatus: "error",

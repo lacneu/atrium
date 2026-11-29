@@ -38,6 +38,11 @@ import { partStorageField } from "./lib/blobs";
 import { minChatSortKey } from "./chats";
 import { MAX_KNOWLEDGE_CHOICES_PER_CHAT } from "./lib/knowledge";
 import { isTrashed } from "./lib/trash";
+import { wholeQueueLayout, wholeQueueText, type RowsReadBudget } from "./lib/liveTail";
+
+/** What recomposing the cut queue copies of a fork may read (lib/liveTail.ts `wholeQueueText`),
+ *  beside the window it copies, in one transaction (codex 0.106.0 pass 23). */
+const FORK_RECOMPOSE_READ_BYTES = 1024 * 1024;
 import { widgetInstanceForViews } from "./widgets";
 import { partWidgetField } from "./lib/widgetDescriptor";
 import { fileOfLayout } from "./lib/rowParts";
@@ -372,13 +377,22 @@ export const forkChat = mutation({
     const idMap = new Map<Id<"messages">, Id<"messages">>();
     // Widget parts copied into the fork, for the ownership inheritance below.
     const copiedWidgets: Array<{ source: Doc<"messages">; copy: Id<"messages">; viewId: string }> = [];
+    // A settled queue bubble's stored text may be a cut copy (lib/liveTail.ts): the branch
+    // gets its whole answer — the queue fields that carry it are not copied.
+    // A share of the transaction the window already read into: past it, the stored copy.
+    const rowsBudget: RowsReadBudget = { bytes: 0, limit: FORK_RECOMPOSE_READ_BYTES, queries: 0, queryLimit: 600, scanned: 0, scanLimit: 8_000 };
     for (const msg of slice) {
+      // A settled queue bubble no projection laid out yet: copied AS SHOWN, its text and a row
+      // layout over it (lib/liveTail.ts `wholeQueueLayout`, codex 0.106.0 pass 37) — a reply of
+      // an image alone has no text to copy. Else its whole text.
+      const queueWhole = bare.has(String(msg._id)) ? null : await wholeQueueLayout(ctx, msg, rowsBudget);
+      const layoutOf = (m: Doc<"messages">) => rowLayoutOf(m) ?? (m._id === msg._id ? queueWhole?.layout : undefined);
       const newMsgId = await ctx.db.insert("messages", {
         chatId: forkId,
         userId,
         role: msg.role,
         status: msg.status,
-        text: msg.text,
+        text: queueWhole?.text ?? (await wholeQueueText(ctx, msg, rowsBudget)),
         // WHO wrote it and WHEN ride the copy. A guest's turn stays theirs in the
         // branch — without it the fork's owner (the forker) would be its author in
         // the thread, the summaries and the rehydrated history. The writing time
@@ -428,7 +442,7 @@ export const forkChat = mutation({
         // rows (text spans, order, files, remote references, cards, widgets, cut notice)
         // and its display group — the head's copy, which precedes it in this loop (R4).
         // …without its reasoning marks: the reasoning stays in the original rows (0.103.0).
-        ...(rowLayoutOf(msg) !== undefined ? { rowLayout: layoutWithoutReasoning(rowLayoutOf(msg)!) } : {}),
+        ...(layoutOf(msg) !== undefined ? { rowLayout: layoutWithoutReasoning(layoutOf(msg)!) } : {}),
         ...(msg.displayGroupId !== undefined && idMap.has(msg.displayGroupId as Id<"messages">)
           ? { displayGroupId: String(idMap.get(msg.displayGroupId as Id<"messages">)) }
           : {}),
@@ -438,7 +452,10 @@ export const forkChat = mutation({
       if (msg.displayGroupId === String(msg._id)) await ctx.db.patch(newMsgId, { displayGroupId: String(newMsgId) });
       // …and the state of each file its rows name (copied with the SAME blob, gone,
       // refused, pending): the view reads a row's file through its record.
-      const fileRecords = rowLayoutOf(msg) === undefined ? new Map<string, Id<"transcriptFiles">>() : await copyRowFileRecords(ctx, msg, forkId, source.instanceName ?? "");
+      const fileRecords =
+        layoutOf(msg) === undefined
+          ? new Map<string, Id<"transcriptFiles">>()
+          : await copyRowFileRecords(ctx, { ...msg, rowLayout: layoutOf(msg) }, forkId, source.instanceName ?? "");
       const parts = partsOf.get(String(msg._id)) ?? [];
       // Source `files` rows for this message (lazy: only when a file part
       // exists) — the copy must carry row-level metadata the part does not
@@ -451,7 +468,7 @@ export const forkChat = mutation({
         // …but never the model's reasoning, nor any other reasoning part (0.103.0): a branch is
         // a conversation, and reasoning stays in the original.
         if (p.part.kind === "reasoning") continue;
-        if (rowLayoutOf(msg) !== undefined && !isFilePart(p.part) && p.part.kind !== "widget") {
+        if (layoutOf(msg) !== undefined && !isFilePart(p.part) && p.part.kind !== "widget") {
           await ctx.db.insert("messageParts", { messageId: newMsgId, order: p.order, part: p.part });
           continue;
         }

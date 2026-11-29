@@ -32,6 +32,7 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import { pathOf } from "../../convex/lib/folderTree";
 import { api } from "./convexApi";
+import { exportTextOf } from "./convertMessage";
 import type { Id } from "./convexApi";
 import { APP_HOST } from "@/lib/appHost";
 import {
@@ -2353,10 +2354,10 @@ function ExportMenu({
     const liveByMsg = new Map(liveRows.map((r) => [r.messageId, r.text]));
     const messages: ExportMessage[] = rows.map((m) => ({
       role: m.role,
-      text:
-        m.status === "streaming"
-          ? (liveByMsg.get(m._id as string) ?? m.text)
-          : m.text,
+      // A queue-mode bubble's answer is its lead, its rows and its own text — its view's `text`
+      // is a copy that may be cut or miss a row (codex 0.106.0 pass 35): the live text laid over
+      // it, then the whole answer as the thread shows it.
+      text: exportTextOf(m, m.status === "streaming" ? liveByMsg.get(m._id as string) : undefined),
       createdAt: m.updatedAt ?? m._creationTime,
       ...(m.quotedRefs !== undefined && m.quotedRefs.length > 0
         ? { quotedExcerpts: m.quotedRefs.map((q) => q.excerpt) }

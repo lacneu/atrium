@@ -2337,6 +2337,33 @@ export default defineSchema({
     // steer, Atrium splits only on its own). Absent everywhere else, and on segments opened
     // before 0.105.2.
     segmentSendId: v.optional(v.string()),
+    // ASSISTANT rows, QUEUE MODE (OpenClaw ≥ 2026.10.33, lib/liveTail.ts): the gateway
+    // retires recorded text from its live stream, so the bubble's text is only what is not
+    // recorded yet, shown after its rows. Set by the first stream write carrying `tail`;
+    // a stream write without it (an older bridge) clears it. Absent = cumulative mode.
+    liveTail: v.optional(v.literal(true)),
+    // …the MARK: the bubble shows its rows up to this `seq`; its later assistant rows are
+    // still in its text. Moves only with that text, in one transaction. Absent = 0.
+    liveRowsSeq: v.optional(v.number()),
+    // …QUEUE MODE LEFT for good: a live text over QUEUE_MAX_TEXT_BYTES (lib/liveTail.ts) — the
+    // bubble ends the turn in the cumulative mode, `tail` or not.
+    liveTailOff: v.optional(v.literal(true)),
+    // …a SETTLED bubble's wait (lib/liveTail.ts): the terminal's text, waiting for the rows
+    // its repère needs; the text shown stays until they are stored.
+    pendingTail: v.optional(v.string()),
+    // …that repère: the mark it moves to, and the rows it needs stored.
+    pendingRowsThrough: v.optional(v.number()),
+    pendingRowsNeeded: v.optional(v.array(v.object({ runId: v.string(), seq: v.number() }))),
+    // …a SETTLED queue bubble's own text, kept apart: `text` is then materialized as its
+    // shown rows' composition followed by this, for every reader of the stored text.
+    liveTailText: v.optional(v.string()),
+    // …the text a settled queue bubble shows BEFORE its rows: an announce merge's parked
+    // parent reply (`announcePrefix`, consumed by the terminal), kept for the composition.
+    queueLead: v.optional(v.string()),
+    // A settled queue bubble whose stored `text` is NOT its whole answer (cut to fit beside
+    // its own text and lead, or composed from rows not all read): a reader of `text` alone —
+    // an export, a fork — composes it again (lib/liveTail.ts `wholeQueueText`).
+    queueTextCut: v.optional(v.literal(true)),
     // USER rows only: the send identity of the dispatch that carried this message (the
     // outbox row's `sendId`, see there) — the key the transcript's `"<sendId>:user"` row
     // is reconciled on (invariant I3). The LAST dispatch wins (a regenerate re-sends the
@@ -2918,6 +2945,10 @@ export default defineSchema({
     // (`transcriptRowReasoning`, lib/transcriptProjection.ts `rowReasoningSignature`) — the
     // mark that the row carries one, compared by a read instead of loading the text.
     thinkingSig: v.optional(v.string()),
+    // The row's TEXT is stored (`transcriptRowTexts.text` non-empty) — not only its identity
+    // or blocks whose text was omitted over the bridge's bound. What a queue-mode wait needs
+    // before it shows the text that row withdrew (lib/liveTail.ts `rowsStored`).
+    textStored: v.optional(v.literal(true)),
     updatedAt: v.number(),
   })
     .index("by_chat_session_entry", ["chatId", "sessionKey", "entryId"])
@@ -2925,6 +2956,10 @@ export default defineSchema({
     .index("by_chat_session_live", ["chatId", "sessionKey", "liveOnly", "sessionId", "seq"])
     .index("by_chat_session_seq", ["chatId", "sessionKey", "sessionId", "seq"])
     .index("by_chat_run", ["chatId", "runId"])
+    // …in transcript order: the queue mode's DUE rows (lib/liveTail.ts `maxDueSeq`), a
+    // run's rows past a bubble's mark read from the newest — bounded whatever the run's
+    // length, where `by_chat_run` reads in insertion order from the oldest.
+    .index("by_chat_run_seq", ["chatId", "runId", "seq"])
     .index("by_chat_send", ["chatId", "sendId"])
     // Projection `on` (phase 4): the user rows that STEERED into a run cut its bubble
     // into segments (CU-20) — one bounded range per run.
@@ -4002,6 +4037,17 @@ export default defineSchema({
     // text the guard never refused) still win, which an existing abort test
     // proves is a real case. Transient: the row dies with the turn.
     refusedText: v.optional(v.string()),
+    // QUEUE MODE: mirrors `messages.liveTail`, so the hot path reads it at no extra cost.
+    liveTail: v.optional(v.literal(true)),
+    // QUEUE MODE LEFT for good by this stream (its text passed QUEUE_MAX_TEXT_BYTES, lib/liveTail.ts):
+    // its later writes are read as cumulative ones, `tail` or not. Mirrors `messages.liveTailOff`.
+    liveTailOff: v.optional(v.literal(true)),
+    // …a write whose repère needs rows not stored yet: its text, waiting for them
+    // (lib/liveTail.ts). `text` (shown) does not move meanwhile.
+    pendingText: v.optional(v.string()),
+    // …that repère: the mark it moves to, and the rows it needs stored.
+    pendingRowsThrough: v.optional(v.number()),
+    pendingRowsNeeded: v.optional(v.array(v.object({ runId: v.string(), seq: v.number() }))),
     // The guard's REFUSAL COUNTERS for this stream (lib/snapshotRegression.ts): the
     // first refusal is traced in full, the rest only count here, and the path that
     // ends the row traces ONE summary when there was more than one. Diagnostic only;

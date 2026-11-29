@@ -1225,14 +1225,14 @@
     },
     {
       "source": "docs/UPSTREAM_INTERPRETATION.md",
-      "cite": "bridge/src/providers/openclaw/normalizer.ts:2128",
+      "cite": "bridge/src/providers/openclaw/normalizer.ts:2160",
       "repo": "atrium",
       "tag": null,
       "path": "bridge/src/providers/openclaw/normalizer.ts",
       "lines": [
         [
-          2128,
-          2128
+          2160,
+          2160
         ]
       ],
       "literals": [
@@ -3624,14 +3624,14 @@
     },
     {
       "source": "docs/UPSTREAM_INTERPRETATION.md",
-      "cite": "bridge/src/providers/openclaw/openclaw-client.ts:1640-1651",
+      "cite": "bridge/src/providers/openclaw/openclaw-client.ts:1653-1664",
       "repo": "atrium",
       "tag": null,
       "path": "bridge/src/providers/openclaw/openclaw-client.ts",
       "lines": [
         [
-          1640,
-          1651
+          1653,
+          1664
         ]
       ],
       "literals": [
@@ -4936,6 +4936,43 @@
       ],
       "literals": [
         "return \"unknown\""
+      ]
+    },
+    {
+      "source": "docs/UPSTREAM_INTERPRETATION.md",
+      "cite": "$UP/src/gateway/server-broadcast.ts:431,640",
+      "repo": "upstream",
+      "tag": "2026.10.33",
+      "path": "src/gateway/server-broadcast.ts",
+      "lines": [
+        [
+          431,
+          431
+        ],
+        [
+          640,
+          640
+        ]
+      ],
+      "literals": [
+        "const nextSeq = (clientSeq.get(c) ?? 0) + 1;",
+        "clientSeq.set(c, nextSeq);"
+      ]
+    },
+    {
+      "source": "docs/UPSTREAM_INTERPRETATION.md",
+      "cite": "$UP/src/gateway/server-chat-state.projection.test.ts:195-226",
+      "repo": "upstream",
+      "tag": "2026.10.33",
+      "path": "src/gateway/server-chat-state.projection.test.ts",
+      "lines": [
+        [
+          195,
+          226
+        ]
+      ],
+      "literals": [
+        "keeps earlier unsaved text when a later item commits"
       ]
     }
   ]

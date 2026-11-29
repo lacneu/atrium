@@ -280,7 +280,27 @@ export interface ConvexMessageView {
   /** An ACTIVE bubble whose rows already speak (convex/messages.ts `activeRowLayout`): the
    *  rows' composition (`rowLayout` indexes it) and the run's own assistant row texts, in
    *  transcript order — what the live cumulative text is reduced by (src/chat/streamTail.ts). */
-  activeRows?: { text: string; persisted: Array<{ role: string; runId: string | null; commentaryItemId?: string; text: string | null }> };
+  activeRows?: {
+    text: string;
+    persisted: Array<{ role: string; runId: string | null; commentaryItemId?: string; text: string | null }>;
+    /** QUEUE MODE, a SETTLED bubble only: its row layout and files (the top-level ones stay
+     *  absent for an older SPA, which reads a settled bubble's `text` alone). */
+    rowLayout?: RowLayoutView[];
+    rowFiles?: RowFileView[];
+    /** QUEUE MODE only (`liveTail`): the bubble's own text, shown AS IS after its rows — the
+     *  live text while it streams (`overlayLiveText`), its stored text once settled. */
+    tail?: string;
+    /** QUEUE MODE only: what the bubble shows BEFORE its rows — an announce merge's parent
+     *  reply (the cumulative mode composes it at the head of the live text). */
+    lead?: string;
+  };
+  /** QUEUE MODE (OpenClaw ≥ 2026.10.33, convex/lib/liveTail.ts): the gateway retires
+   *  recorded text from its stream, so the bubble's text is only what is not recorded yet —
+   *  shown after its rows, never reduced by them. Absent: the cumulative mode. */
+  liveTail?: true;
+  /** QUEUE MODE: an announce merge's parent reply, shown before the live text of a bubble
+   *  no row composes yet (`overlayLiveText`). */
+  queueLead?: string;
   /** What the display withholds (Olivier's R4 decision: no visible duplicate). */
   displayHidden?: DisplayHiddenView[];
   /** On the window's FIRST row only: older messages may exist that the window does not

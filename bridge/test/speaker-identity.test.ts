@@ -18,7 +18,7 @@ import {
   OpenClawConnection,
   OpenClawError,
 } from "../src/providers/openclaw/openclaw-client.js";
-import type { GatewayFrame } from "../src/providers/openclaw/openclaw-client.js";
+import { eventRunId, type GatewayFrame } from "../src/providers/openclaw/openclaw-client.js";
 import { LiveTextBaselines } from "../src/providers/openclaw/live-text-baseline.js";
 import type { SeqGap } from "../src/providers/openclaw/frame-seq.js";
 import { SessionRegistry } from "../src/session.js";
@@ -173,6 +173,26 @@ function source(speakerConn: OpenClawConnection | Error) {
 }
 
 describe("who sends a participant's turn", () => {
+  it("queue mode (2026.10.33): the session's rows are subscribed on the participant's socket before the route and the send", async () => {
+    const owner = ownerConn();
+    const bob = Object.assign(fakeConn(), { gatewayVersion: "2026.10.33" });
+    const { src, routed } = source(bob);
+    const order: string[] = [];
+    src.subscribeRows = vi.fn(async (from: OpenClawConnection, key: string) => {
+      order.push(`subscribe:${key}:${routed.length}`);
+      expect(from).toBe(bob);
+    });
+    await sendAsSpeaker(owner, params, { speakerGatewayUser: "bob", chatId: "c1" }, proxyConfig, src);
+    expect(order).toEqual(["subscribe:agent:a:atrium:chat:owner:c1:0"]);
+    expect(routed).toHaveLength(1);
+    // A gateway before 2026.10.33: no subscription.
+    const old = Object.assign(fakeConn(), { gatewayVersion: "2026.9.36" });
+    const second = source(old);
+    second.src.subscribeRows = vi.fn(async () => {});
+    await sendAsSpeaker(owner, params, { speakerGatewayUser: "bob", chatId: "c1" }, proxyConfig, second.src);
+    expect(second.src.subscribeRows).not.toHaveBeenCalled();
+  });
+
   it("the participant's own socket, and its run is routed to the conversation's socket", async () => {
     const owner = ownerConn();
     const bob = fakeConn();
@@ -279,6 +299,64 @@ describe("the speaker socket carries the participant's run in full", () => {
     expect(speakerOnlyRunId(frame("r1", 1))).toBe("r1");
     expect(speakerOnlyRunId(frame("r1", 2))).toBeNull();
     expect(speakerOnlyRunId({ type: "event", event: "chat", payload: { runId: "r1" } })).toBeNull();
+  });
+
+  // QUEUE MODE (0.106.0, codex pass 1): the rows of a carried run reach the owner's ledger in
+  // the run's own order only if the speaker socket subscribes them — they carry the run's
+  // id, so they are forwarded with its frames.
+  it("subscribes the session's rows on the speaker socket once per key; a row of the carried run is forwarded in order", async () => {
+    const pool = new SpeakerPool();
+    const bob = fakeConn();
+    const owner = ownerConn();
+    const conn = await pool.acquire("lacneu\u0000bob", async () => bob);
+    await pool.subscribeRows(conn, "agent:main:k");
+    await pool.subscribeRows(conn, "agent:main:k");
+    expect(vi.mocked(bob.request).mock.calls.filter(([m]) => m === "sessions.messages.subscribe")).toHaveLength(1);
+    expect(bob.request).toHaveBeenCalledWith("sessions.messages.subscribe", { key: "agent:main:k" }, 10_000);
+    pool.route(conn, "r1", owner);
+    const row: GatewayFrame = {
+      type: "event",
+      event: "session.message",
+      payload: { runId: "r1", sessionKey: "agent:main:k", message: { role: "assistant", __openclaw: { seq: 4, runId: "r1" } } },
+    } as GatewayFrame;
+    bob.feed(row);
+    bob.feed(frame("r1", 5));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(owner.injected).toEqual([row, frame("r1", 5)]);
+    pool.closeAll();
+  });
+
+  it("a tool row naming its run only in its own metadata is forwarded with that run (codex 0.106.0 pass 5)", async () => {
+    const pool = new SpeakerPool();
+    const bob = fakeConn();
+    const owner = ownerConn();
+    const conn = await pool.acquire("lacneu\u0000bob", async () => bob);
+    pool.route(conn, "r1", owner);
+    const toolRow: GatewayFrame = {
+      type: "event",
+      event: "session.message",
+      payload: { sessionKey: "agent:main:k", message: { role: "toolResult", __openclaw: { seq: 6, runId: "r1" } } },
+    } as GatewayFrame;
+    bob.feed(toolRow);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(owner.injected).toEqual([toolRow]);
+    expect(eventRunId(toolRow)).toBe("r1");
+    pool.closeAll();
+  });
+
+  it("a refused row subscription is asked again at the next send", async () => {
+    const pool = new SpeakerPool();
+    let refuse = true;
+    const bob = fakeConn(async (method) => {
+      if (method === "sessions.messages.subscribe" && refuse) throw new Error("refused");
+      return { payload: {} };
+    });
+    const conn = await pool.acquire("lacneu\u0000bob", async () => bob);
+    await pool.subscribeRows(conn, "agent:main:k");
+    refuse = false;
+    await pool.subscribeRows(conn, "agent:main:k");
+    expect(vi.mocked(bob.request).mock.calls.filter(([m]) => m === "sessions.messages.subscribe")).toHaveLength(2);
+    pool.closeAll();
   });
 
   it("forwards EVERY frame of a carried run, in the speaker socket's order; drops other runs", async () => {

@@ -105,6 +105,42 @@ import type { SnapshotSource } from "./core/snapshot-source.js";
 export type FinalizeStatus = "complete" | "error" | "aborted";
 
 /**
+ * QUEUE MODE of a bubble's live text (OpenClaw 2026.10.33+, providers/openclaw/normalizer.ts
+ * `liveTextIsTail`): `tail: true` on a live-text write says the text is the gateway's stream
+ * tail — what its transcript has not recorded yet — never the run's whole text. Convex then
+ * shows the run's rows before it. Absent: cumulative, the meaning every earlier write had.
+ * Never sent in cumulative mode.
+ */
+/** One row a repère needs stored: its run (the name its row carries) and its `seq`. */
+export type RowRef = { runId: string; seq: number };
+/** QUEUE MODE: what the gateway had recorded when it sent a `replace` or a terminal
+ *  (providers/openclaw/row-ledger.ts): `through`, the highest `seq` of the turn's run rows read before it on the
+ *  conversation socket; `needed`, the turn's assistant rows among them. */
+export type RowsMark = { through: number; needed: RowRef[] };
+
+export interface LiveTextOpts {
+  tail?: true;
+  /** Queue mode, on a `replace` or a terminal: the REPÈRE the frame was read with
+   *  (providers/openclaw/row-ledger.ts) — the rows the gateway recorded before it. Convex
+   *  shows the text with the rows up to `through` once every row `needed` is stored
+   *  (convex/lib/liveTail.ts). */
+  rows?: RowsMark;
+}
+
+/** A finalize's queue-mode facts (`LiveTextOpts`): `retired` — the gateway retired part of
+ *  the run, so `text` is the tail and the rows hold the rest; `complete` — the run's whole
+ *  text, the fallback of a conversation no row will ever complete. Sent with `retired`
+ *  only, and only in queue mode. */
+export interface FinalTextOpts extends LiveTextOpts {
+  retired?: true;
+  complete?: string;
+  /** Not a wire field: the finalize is sent WITHOUT `text`, which Convex reads as "keep
+   *  the text the bubble holds" (convex/stream.ts `finalizeMessageCore`). Queue mode only:
+   *  a resumed turn ended before learning what its bubble shows. */
+  keepText?: true;
+}
+
+/**
  * A sub-agent observation upsert (see convex/subAgents.ts + the SubAgentObserver).
  * Keyed by `childSessionKey`. NOT message-scoped -- a child outlives the parent
  * turn -- so the writer records it independent of any message stream. `resultText`
@@ -521,6 +557,8 @@ export interface ConvexWriter {
     afterMessageId: string | null,
     /** The settling segment's whole text (authoritative, like a finalize's). */
     text?: string,
+    /** Queue mode (`LiveTextOpts`): the settling segment shows its rows; `text` is "". */
+    opts?: LiveTextOpts,
   ): Promise<string | null>;
   /** PROJECTION `on` (phase 3, CU-8): a distinct late final of a settled run. `writeKey`
    *  names THIS write (the same across its retries): with it the write may be asked
@@ -536,9 +574,9 @@ export interface ConvexWriter {
   /** Text the run sent after its bubble settled: written only as a strict extension of
    *  that message's text (internal.stream.completeSettledText). True: the message holds
    *  this text (written now, or by an earlier attempt). False: refused. */
-  completeSettledText?(args: { messageId: string; runId: string; text: string }): Promise<boolean>;
+  completeSettledText?(args: { messageId: string; runId: string; text: string; tail?: true; rows?: RowsMark }): Promise<boolean>;
   /** message.delta -> internal.stream.appendDelta. */
-  appendDelta(messageId: string, text: string): Promise<void>;
+  appendDelta(messageId: string, text: string, opts?: LiveTextOpts): Promise<void>;
   /** The bubble the TRANSCRIPT made for a run (projection `on`, codex phase 4 pass 21):
    *  a run closed by the transcript before its bubble opened here still delivers its
    *  media and terminal — onto that bubble. Verified by Convex against this bridge's
@@ -587,6 +625,7 @@ export interface ConvexWriter {
     text: string,
     replace?: boolean,
     source?: SnapshotSource,
+    opts?: LiveTextOpts,
   ): Promise<boolean>;
   /** tool.status -> internal.stream.addPart(kind:tool). */
   addToolPart(messageId: string, part: ToolPart): Promise<void>;
@@ -847,7 +886,9 @@ export interface ConvexWriter {
        *  message it explains does not — and which fires conditionally, so an
        *  ordinary terminal was computed and written nowhere. */
       finalizeCause?: string | null;
-    },
+      /** Projection `on` (phase 3): nothing visible ⇒ no bubble (stream.finalize). */
+      dropIfEmpty?: boolean;
+    } & FinalTextOpts,
   ): Promise<void>;
   /**
    * Session re-hydration: a bounded block of this chat's prior turns (excluding
@@ -1232,7 +1273,8 @@ type IngestOp =
       messageId: string;
       text: string;
       runId?: string | null;
-    } & RecTags)
+    } & RecTags &
+      LiveTextOpts)
   | ({
       op: "clearSessionState";
       chatId: string;
@@ -1254,7 +1296,8 @@ type IngestOp =
       snapshotSource?: SnapshotSource;
       /** The producer of the text Convex holds now, as this writer last confirmed it. */
       keptSource?: SnapshotSource;
-    } & RecTags)
+    } & RecTags &
+      LiveTextOpts)
   | {
       op: "advancePlan";
       messageId: string;
@@ -1422,11 +1465,12 @@ type IngestOp =
       onlyIfRetrying?: boolean;
       runId?: string | null;
     }
-  | {
+  | ({
       op: "finalize";
       messageId: string;
       status: FinalizeStatus;
-      text: string;
+      /** Absent: keep the text the bubble holds (queue mode, `FinalTextOpts.keepText`). */
+      text?: string;
       error: string | null;
       errorKind?: string | null;
       runId?: string | null;
@@ -1440,7 +1484,7 @@ type IngestOp =
       recoverableSession?: boolean;
       /** Projection `on`: a complete terminal with nothing visible leaves no bubble. */
       dropIfEmpty?: boolean;
-    }
+    } & FinalTextOpts)
   // The bubble the transcript made for a closed run (projection `on`, phase 4).
   | {
       op: "projectedBubble";
@@ -1482,7 +1526,7 @@ type IngestOp =
   | { op: "updateRunId"; messageId: string; runId: string }
   | { op: "linkRunBubble"; messageId: string; clientRunId: string; runId: string; cursor?: string }
   | { op: "heartbeat"; messageId: string }
-  | { op: "splitSegment"; messageId: string; afterMessageId: string | null; text?: string }
+  | ({ op: "splitSegment"; messageId: string; afterMessageId: string | null; text?: string } & LiveTextOpts)
   | {
       op: "appendLateFinal";
       chatId: string;
@@ -1501,7 +1545,7 @@ type IngestOp =
       /** The bridge's key for THIS write, the same across its retries. */
       writeKey: string;
     }
-  | { op: "completeSettledText"; messageId: string; runId: string; text: string }
+  | { op: "completeSettledText"; messageId: string; runId: string; text: string; tail?: true; rows?: RowsMark }
   // A child's session row as read from the gateway (0.101.4).
   | {
       op: "applySubAgentRowStatus";
@@ -1765,6 +1809,9 @@ export class HttpConvexWriter implements ConvexWriter {
   // which corrects liveText whether or not the failed delta landed. Cleared once a
   // full snapshot resyncs; evicted with forgetMessage.
   private pendingResync = new Set<string>();
+  // Messages whose live text is in QUEUE MODE (a write said `tail`): the coalesced delta
+  // flush states it too. Evicted with forgetMessage.
+  private tailMessages = new Set<string>();
   // WHICH producer wrote what `confirmedText` holds (the last successful write that
   // advanced it: a snapshot's source, or `delta_stream` for flushed deltas). Rides a
   // full setSnapshot as `keptSource`, so a write Convex refuses as a regression names
@@ -1991,8 +2038,16 @@ export class HttpConvexWriter implements ConvexWriter {
     this.confirmedText.delete(messageId);
     this.confirmedSource.delete(messageId);
     this.pendingResync.delete(messageId);
+    this.tailMessages.delete(messageId);
     this.chains.delete(messageId);
     this.recTurns.delete(messageId);
+  }
+
+  /** The `tail` field of a write to `messageId` (`LiveTextOpts`), noting it for the
+   *  message's later coalesced flushes. Empty in cumulative mode. */
+  private tailOf(messageId: string, opts?: LiveTextOpts): LiveTextOpts {
+    if (opts?.tail === true) this.tailMessages.add(messageId);
+    return this.tailMessages.has(messageId) ? { tail: true } : {};
   }
 
   /**
@@ -2093,10 +2148,10 @@ export class HttpConvexWriter implements ConvexWriter {
     return typeof res?.messageId === "string" ? res.messageId : null;
   }
 
-  /** Most pages of one run's bubbles a link asks for (Convex takes 32 a page — convex/
-   *  stream.ts `linkRunBubble`): beyond every segment a transcript read can place
-   *  (convex/lib/transcriptProjection.ts `MAX_CUTS_READ`). */
-  private static readonly MAX_LINK_PAGES = 64;
+  /** Most pages of one run's bubbles a link asks for (Convex takes ONE a page from 0.106.0 —
+   *  convex/stream.ts `linkRunBubble` LINK_PAGE_SEGMENTS): beyond every segment a transcript
+   *  read can place (convex/lib/transcriptProjection.ts `MAX_CUTS_READ`, 1000 cuts). */
+  private static readonly MAX_LINK_PAGES = 1024;
 
   async linkRunBubble(messageId: string, clientRunId: string, runId: string): Promise<boolean> {
     // EVERY bubble of the run, page after page: the link holds only once Convex answers
@@ -2234,7 +2289,8 @@ export class HttpConvexWriter implements ConvexWriter {
     };
   }
 
-  async appendDelta(messageId: string, text: string): Promise<void> {
+  async appendDelta(messageId: string, text: string, opts?: LiveTextOpts): Promise<void> {
+    if (opts?.tail === true) this.tailMessages.add(messageId);
     // t0: stamp when the first delta of the current (un-flushed) batch arrives.
     if (!this.pendingFirstAt.has(messageId)) {
       this.pendingFirstAt.set(messageId, Date.now());
@@ -2311,6 +2367,7 @@ export class HttpConvexWriter implements ConvexWriter {
           text,
           ...this.genTag(messageId),
           ...this.recTags(messageId, text, recvAt),
+          ...this.tailOf(messageId),
         });
         // liveText now == prior + this delta. Track it so a later snapshot can be
         // diffed to a suffix (only AFTER the post succeeds — a failure re-buffers
@@ -2392,7 +2449,9 @@ export class HttpConvexWriter implements ConvexWriter {
     text: string,
     replace?: boolean,
     source?: SnapshotSource,
+    opts?: LiveTextOpts,
   ): Promise<boolean> {
+    const tail = this.tailOf(messageId, opts);
     // t0: this snapshot FRAME's receipt (snapshot-streaming gateways never call
     // appendDelta, so without this the bridge-internal segment is empty for them).
     const recvAt = Date.now();
@@ -2415,8 +2474,12 @@ export class HttpConvexWriter implements ConvexWriter {
     // write leaves it at `prev` and the next snapshot re-extends with no gap.
     const prev = this.confirmedText.get(messageId) ?? "";
     const kept = this.confirmedSource.get(messageId);
+    // QUEUE MODE: a replacement is always written whole. What this writer confirmed is not
+    // always what Convex shows (a bubble resumed after a restart, a segment a cut opened,
+    // a replacement Convex holds back for its row), and Convex reads the replacement itself.
     const canSuffix =
       !this.pendingResync.has(messageId) &&
+      !(tail.tail === true && replace === true) &&
       text.length > prev.length &&
       text.startsWith(prev);
     try {
@@ -2428,6 +2491,7 @@ export class HttpConvexWriter implements ConvexWriter {
           text: suffix,
           ...this.genTag(messageId),
           ...this.recTags(messageId, suffix, recvAt),
+          ...tail,
         });
       } else {
         const ack = await this.post<{ applied?: boolean }>({
@@ -2439,6 +2503,8 @@ export class HttpConvexWriter implements ConvexWriter {
           ...(kept !== undefined ? { keptSource: kept } : {}),
           ...this.genTag(messageId),
           ...this.recTags(messageId, text, recvAt),
+          ...tail,
+          ...(tail.tail === true && opts?.rows !== undefined ? { rows: opts.rows } : {}),
         });
         if (ack?.applied === false) {
           // Convex kept the text it already had (anti-regression guard, a
@@ -3152,7 +3218,7 @@ export class HttpConvexWriter implements ConvexWriter {
       finalizeCause?: string | null;
       /** Projection `on` (phase 3): nothing visible ⇒ no bubble (stream.finalize). */
       dropIfEmpty?: boolean;
-    },
+    } & FinalTextOpts,
   ): Promise<void> {
     try {
       await this.flushDelta(messageId); // never strand buffered deltas behind final
@@ -3161,7 +3227,7 @@ export class HttpConvexWriter implements ConvexWriter {
         op: "finalize",
         messageId,
         status,
-        text,
+        ...(opts?.tail === true && opts.keepText === true ? {} : { text }),
         error,
         errorKind,
         ...(opts?.discardStreamText === true ? { discardStreamText: true } : {}),
@@ -3175,6 +3241,11 @@ export class HttpConvexWriter implements ConvexWriter {
           ? { finalizeCause: opts.finalizeCause }
           : {}),
         ...(opts?.dropIfEmpty === true ? { dropIfEmpty: true } : {}),
+        ...this.tailOf(messageId, opts),
+        ...(opts?.tail === true && opts.retired === true
+          ? { retired: true as const, complete: opts.complete ?? "" }
+          : {}),
+        ...(opts?.tail === true && opts.rows !== undefined ? { rows: opts.rows } : {}),
         ...this.genTag(messageId),
       });
       // The finalize is the LAST write (it stamps the message's updatedAt) — its
@@ -3256,6 +3327,7 @@ export class HttpConvexWriter implements ConvexWriter {
     messageId: string,
     afterMessageId: string | null,
     text?: string,
+    opts?: LiveTextOpts,
   ): Promise<string | null> {
     if (text === undefined) {
       // Everything streamed so far belongs to the segment that settles.
@@ -3269,14 +3341,21 @@ export class HttpConvexWriter implements ConvexWriter {
       this.pendingDelta.delete(messageId);
     }
     const run = this.runByMessage.get(messageId);
+    const tail = this.tailOf(messageId, opts);
     const ack = await this.post<{ messageId: string | null }>({
       op: "splitSegment",
       messageId,
       afterMessageId,
       ...(text === undefined ? {} : { text }),
+      ...tail,
     });
     this.forgetMessage(messageId);
     if (ack.messageId !== null && run !== undefined) this.runByMessage.set(ack.messageId, run);
+    if (ack.messageId !== null && tail.tail === true) {
+      // The new segment's live text is written whole first: this writer never wrote it.
+      this.tailMessages.add(ack.messageId);
+      this.pendingResync.add(ack.messageId);
+    }
     return ack.messageId;
   }
 
@@ -3314,6 +3393,8 @@ export class HttpConvexWriter implements ConvexWriter {
     messageId: string;
     runId: string;
     text: string;
+    tail?: true;
+    rows?: RowsMark;
   }): Promise<boolean> {
     const ack = await this.post<{ applied?: boolean }>({ op: "completeSettledText", ...args });
     return ack.applied === true;

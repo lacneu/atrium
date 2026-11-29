@@ -129,6 +129,7 @@ import type * as lib_instanceCascade from "../lib/instanceCascade.js";
 import type * as lib_instanceConfig from "../lib/instanceConfig.js";
 import type * as lib_knowledge from "../lib/knowledge.js";
 import type * as lib_kpiMetrics from "../lib/kpiMetrics.js";
+import type * as lib_liveTail from "../lib/liveTail.js";
 import type * as lib_liveTurnDifficulty from "../lib/liveTurnDifficulty.js";
 import type * as lib_locales from "../lib/locales.js";
 import type * as lib_mediaName from "../lib/mediaName.js";
@@ -345,6 +346,7 @@ declare const fullApi: ApiFromModules<{
   "lib/instanceConfig": typeof lib_instanceConfig;
   "lib/knowledge": typeof lib_knowledge;
   "lib/kpiMetrics": typeof lib_kpiMetrics;
+  "lib/liveTail": typeof lib_liveTail;
   "lib/liveTurnDifficulty": typeof lib_liveTurnDifficulty;
   "lib/locales": typeof lib_locales;
   "lib/mediaName": typeof lib_mediaName;

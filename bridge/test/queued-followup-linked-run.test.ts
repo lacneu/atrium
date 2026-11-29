@@ -723,17 +723,22 @@ describe("the link stated AFTER the client run opened its turn", () => {
     warned.mockRestore();
   });
 
-  it("the row recorded under the execution run is the client run's: an emptied stream keeps its text", async () => {
-    // 2026.10.33 withdraws recorded text from the stream (retired-live-text.test.ts): the
-    // row names the execution run, the stream the client run.
+  it("queue mode (2026.10.33): the client run's emptied stream is written as it comes; the link alone joins the rows", async () => {
+    // The bridge keeps no row and no text for the link: Convex shows the execution run's
+    // rows on the bubble once it is told (`linkRunBubble`), before any row is posted.
     const { rm, calls } = await spokenFirst();
+    rm.setGatewayVersionSource(() => "2026.10.33");
     expect(rm.noteRunLink(X, C, 1001)).toBe(true);
-    await rm.onAssistantRow({ runId: X, seq: 16 });
+    await rm.runLinksRecorded();
+    expect(links(calls)).toEqual([["m1", C, X]]);
     await rm.feed(chat(C, { seq: 9, state: "delta", deltaText: "", replace: true, message: said("") }), 1001);
-    await rm.feed(chat(C, { seq: 1, state: "final", message: said("Hi") }), 1002);
-    expect(calls.filter((c) => c.op === "setSnapshot" && c.args[1] === "")).toEqual([]);
-    expect(calls.filter((c) => c.op === "setSnapshot" && c.args[2] === true)).toEqual([]);
-    expect(terminals(calls).map((t) => [t.messageId, t.status, t.text])).toEqual([["m1", "complete", "Hi"]]);
+    await rm.feed(chat(C, { seq: 10, state: "final", message: { ...said("Hi"), openclawDisplayContent: [] } }), 1002);
+    const emptied = calls.filter((c) => c.op === "setSnapshot" && c.args[1] === "");
+    expect(emptied.map((c) => c.args.slice(1))).toEqual([["", true, "chat_delta_replace", { tail: true }]]);
+    expect(calls.findIndex((c) => c.op === "linkRunBubble")).toBeLessThan(calls.indexOf(emptied[0]!));
+    const final = calls.find((c) => c.op === "finalize")!;
+    expect([final.args[0], final.args[1], final.args[2]]).toEqual(["m1", "complete", ""]);
+    expect(final.args[5]).toMatchObject({ tail: true, retired: true, complete: "Hi" });
   });
 
   it("an execution run that already has a turn of its own is not joined to the client run's (two bubbles exist)", async () => {
@@ -1093,10 +1098,11 @@ describe("the writer covers every bubble of the run before it says linked", () =
   });
 
   it("a run with more pages than any read can place is refused, not confirmed", async () => {
-    const { sent, w } = writerAnswering(Array.from({ length: 200 }, () => ({ ok: true, linked: true, continueCursor: "again" })));
+    // One segment a page (convex/stream.ts LINK_PAGE_SEGMENTS): past every cut a read places.
+    const { sent, w } = writerAnswering(Array.from({ length: 2000 }, () => ({ ok: true, linked: true, continueCursor: "again" })));
     const quiet = vi.spyOn(console, "warn").mockImplementation(() => {});
     expect(await w.linkRunBubble("m1", C, X)).toBe(false);
-    expect(sent.length).toBe(64);
+    expect(sent.length).toBe(1024);
     quiet.mockRestore();
   });
 });

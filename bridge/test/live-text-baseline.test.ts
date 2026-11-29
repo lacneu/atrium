@@ -129,6 +129,37 @@ describe("chat deltas: the cumulative message is rebuilt per run", () => {
   });
 });
 
+// CODEX 0.106.0 PASS 33: on 2026.10.33 a withdrawal reuses the run's last seq; a `replace` with
+// its text at that seq is the stream now — the next append lands on it, not on what it withdrew.
+describe("a replace at the same seq moves the baseline", () => {
+  it("« A » at seq 5, its withdrawal at seq 5, then « B » appended at seq 6: « B »", () => {
+    const b = new LiveTextBaselines();
+    const text = (t: string) => ({ role: "assistant", content: [{ type: "text", text: t }] });
+    b.project(chat({ state: "delta", seq: 5, message: text("A") }));
+    b.project(chat({ state: "delta", seq: 5, replace: true, deltaText: "", message: { role: "assistant", content: [] } }));
+    const next = b.project(chat({ state: "delta", seq: 6, deltaText: "B" }));
+    expect(next.gap).toBeNull();
+    const content = (messageOf(next.frame) as { content: Array<{ text?: string }> }).content;
+    expect(content.map((c) => c.text ?? "").join("")).toBe("B");
+  });
+});
+
+// CODEX 0.106.0 PASS 39: a verbatim retransmission of a replace already applied at that seq is
+// a copy — it never moves the baseline back to the text a later withdrawal removed.
+describe("a retransmitted replace at the same seq", () => {
+  it("« A. », its withdrawal, the « A. » frame again, then « B. » appended: « B. »", () => {
+    const b = new LiveTextBaselines();
+    const text = (t: string) => ({ role: "assistant", content: [{ type: "text", text: t }] });
+    const first = chat({ state: "delta", seq: 5, replace: true, deltaText: "A.", message: text("A.") });
+    b.project(first);
+    b.project(chat({ state: "delta", seq: 5, replace: true, deltaText: "", message: { role: "assistant", content: [] } }));
+    b.project(chat({ state: "delta", seq: 5, replace: true, deltaText: "A.", message: text("A.") }));
+    const next = b.project(chat({ state: "delta", seq: 6, deltaText: "B." }));
+    const content = (messageOf(next.frame) as { content: Array<{ text?: string }> }).content;
+    expect(content.map((c) => c.text ?? "").join("")).toBe("B.");
+  });
+});
+
 describe("agent assistant deltas: data.text is rebuilt per run and item", () => {
   it("upstream's own pair: {text,delta} then {delta}", () => {
     const b = new LiveTextBaselines();

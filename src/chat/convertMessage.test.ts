@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { convertConvexMessage, displayFilename } from "./convertMessage";
+import { answerTextOf, convertConvexMessage, displayFilename, exportTextOf, isEmptyQueueSegment, overlayLiveText } from "./convertMessage";
 import type {
   ConvexMessagePartView,
   ConvexMessageView,
@@ -645,5 +645,175 @@ describe("the gateway's status notices ride the bubble's metadata, never its con
 
   it("a bubble without one carries none", () => {
     expect("gatewayNotices" in customMeta(makeMessage({ text: "hello" }))).toBe(false);
+  });
+});
+
+// QUEUE MODE (OpenClaw ≥ 2026.10.33, convex/lib/liveTail.ts): the gateway already withdrew
+// from the live text what the rows hold, and Convex moves the rows with that text. The live
+// text is shown AS IS after the rows — never reduced by them (the cumulative mode's
+// prefix rule, src/chat/streamTail.ts, would eat a message that begins like a row).
+describe("a queue-mode bubble: its rows, then its live text as it is", () => {
+  const texts = (m: ConvexMessageView) =>
+    (convertConvexMessage(m).content as ReadonlyArray<{ type: string; text?: string }>)
+      .filter((p) => p.type === "text")
+      .map((p) => (p.text ?? "").trim())
+      .filter((t) => t !== "");
+  const streaming = (live: string, liveTail: boolean) =>
+    overlayLiveText(
+      makeMessage({
+        status: "streaming",
+        runId: "r1",
+        text: "A",
+        rowLayout: [{ entryId: "a3", start: 0, end: 1 }],
+        activeRows: { text: "A", persisted: [{ role: "assistant", runId: "r1", text: "A" }] },
+        ...(liveTail ? { liveTail: true as const } : {}),
+      }),
+      live,
+    );
+
+  it("a live text that begins with a row's text is not cut (codex pass 6, `A\n\nA`)", () => {
+    expect(texts(streaming("A\n\nA more", true))).toEqual(["A", "A\n\nA more"]);
+  });
+
+  it("the cumulative mode still retires the rows' prefix", () => {
+    expect(texts(streaming("A\n\nmore", false))).toEqual(["A", "more"]);
+  });
+
+  it("settled without a row layout of its own: its rows, then its stored text", () => {
+    const m = makeMessage({
+      runId: "r1",
+      text: "Un.",
+      rowLayout: [{ entryId: "a3", start: 0, end: 3 }],
+      activeRows: { text: "Un.", persisted: [], tail: "Deux." },
+      liveTail: true,
+    });
+    expect(texts(m)).toEqual(["Un.", "Deux."]);
+  });
+
+  // CODEX 0.106.0 PASS 11: no row composes it; its stored text is a copy cut to fit.
+  it("settled with no row: its lead and its own text, whole, never the cut copy", () => {
+    const m = makeMessage({
+      runId: "announce:v1:x:y",
+      text: "Lancée.\n\nRéponse co",
+      activeRows: { text: "", persisted: [], tail: "Réponse complète.", lead: "Lancée." },
+      liveTail: true,
+    });
+    expect(texts(m)).toEqual(["Lancée.", "Réponse complète."]);
+  });
+
+  // CODEX 0.106.0 PASS 22: the rows past the layout's bound end the composition in an entry of
+  // their own — the last laid-out row's spans are rendered alone.
+  it("a last laid-out row with spans, then the overflow's entry: both rendered", () => {
+    const text = "r400\n\nFINAL ANSWER";
+    const m = makeMessage({
+      runId: "r1",
+      text,
+      activeRows: {
+        text,
+        persisted: [],
+        tail: "",
+        rowLayout: [
+          { entryId: "a400", start: 0, end: 4, items: [{ kind: "text", start: 0, end: 4 }] },
+          { entryId: "final", start: 6, end: text.length },
+        ],
+      },
+      liveTail: true,
+    } as never);
+    expect(texts(m)).toEqual(["r400", "FINAL ANSWER"]);
+  });
+
+  // CODEX 0.106.0 PASS 35: a download takes the whole answer the thread shows.
+  it("a download of a settled queue bubble whose text misses its late row, and of a streaming one", () => {
+    const settled = makeMessage({
+      runId: "r1",
+      text: "",
+      activeRows: { text: "LATE FINAL ANSWER", persisted: [], tail: "", rowLayout: [{ entryId: "late", start: 0, end: 17 }] },
+      liveTail: true,
+    });
+    expect(exportTextOf(settled, undefined)).toBe("LATE FINAL ANSWER");
+    const streaming = makeMessage({
+      status: "streaming",
+      runId: "r1",
+      text: "RECORDED",
+      rowLayout: [{ entryId: "a1", start: 0, end: 8 }],
+      activeRows: { text: "RECORDED", persisted: [] },
+      liveTail: true,
+    });
+    expect(exportTextOf(streaming, "TAIL")).toBe("RECORDED\n\nTAIL");
+  });
+
+  // CODEX 0.106.0 PASS 20: a display group's actions read the whole answer, not the cut copy.
+  it("the whole answer of a settled queue bubble: its lead, its rows, its own text", () => {
+    const m = makeMessage({
+      runId: "r1",
+      text: "Un.\n\nDeux co",
+      activeRows: { text: "Un.", persisted: [], tail: "Deux complet.", rowLayout: [{ entryId: "a3", start: 0, end: 3 }] },
+      liveTail: true,
+    });
+    expect(answerTextOf(m)).toBe("Un.\n\nDeux complet.");
+  });
+
+  it("an empty segment a cut closed is not shown; one with a row, a part or an error is", () => {
+    const empty = makeMessage({ text: "", liveTail: true });
+    expect(isEmptyQueueSegment(empty)).toBe(true);
+    expect(isEmptyQueueSegment({ ...empty, rowLayout: [{ entryId: "a3", start: 0, end: 0 }] })).toBe(false);
+    expect(isEmptyQueueSegment({ ...empty, parts: [toolPart("exec")] })).toBe(false);
+    expect(isEmptyQueueSegment({ ...empty, error: "boom" })).toBe(false);
+    expect(isEmptyQueueSegment({ ...empty, liveTail: undefined })).toBe(false);
+    expect(isEmptyQueueSegment({ ...empty, status: "streaming" })).toBe(false);
+    // Something of its own after its rows, or before them (codex 0.106.0 pass 1).
+    expect(isEmptyQueueSegment({ ...empty, activeRows: { text: "", persisted: [], tail: "Réponse finale." } })).toBe(false);
+    expect(isEmptyQueueSegment({ ...empty, activeRows: { text: "", persisted: [], lead: "Lancée." } })).toBe(false);
+    expect(isEmptyQueueSegment({ ...empty, queueLead: "Lancée." })).toBe(false);
+  });
+});
+
+describe("a queue-mode announce merge: the parent's reply first", () => {
+  const texts = (m: ConvexMessageView) =>
+    (convertConvexMessage(m).content as ReadonlyArray<{ type: string; text?: string }>)
+      .filter((p) => p.type === "text")
+      .map((p) => (p.text ?? "").trim())
+      .filter((t) => t !== "");
+  it("with rows: the lead, the rows, the live text", () => {
+    const m = overlayLiveText(
+      makeMessage({
+        status: "streaming",
+        runId: "announce:v1:x:y",
+        text: "Résultat.",
+        rowLayout: [{ entryId: "d5", start: 0, end: 9 }],
+        activeRows: { text: "Résultat.", persisted: [], lead: "La tâche est lancée." },
+        liveTail: true,
+        queueLead: "La tâche est lancée.",
+      }),
+      "Fin.",
+    );
+    expect(texts(m)).toEqual(["La tâche est lancée.", "Résultat.", "Fin."]);
+  });
+  // CODEX 0.106.0 PASS 8: the verbatim Source view and a citation read the whole answer.
+  it("the Source text is the whole answer: the lead, the rows, its own text", () => {
+    const raw = (m: ConvexMessageView) => (convertConvexMessage(m).metadata as { custom: { rawText: string } }).custom.rawText;
+    const settled = makeMessage({
+      runId: "announce:v1:x:y",
+      text: "La tâche est lancée.\n\nUn.\n\nDeux.",
+      activeRows: { text: "Un.", persisted: [], tail: "Deux.", lead: "La tâche est lancée.", rowLayout: [{ entryId: "a3", start: 0, end: 3 }] },
+      liveTail: true,
+    });
+    expect(raw(settled)).toBe("La tâche est lancée.\n\nUn.\n\nDeux.");
+    const live = overlayLiveText(
+      makeMessage({
+        status: "streaming",
+        runId: "r1",
+        text: "Un.",
+        rowLayout: [{ entryId: "a3", start: 0, end: 3 }],
+        activeRows: { text: "Un.", persisted: [] },
+        liveTail: true,
+      }),
+      "Deux",
+    );
+    expect(raw(live)).toBe("Un.\n\nDeux");
+  });
+  it("no row yet: the lead stays at the head of the overlaid live text", () => {
+    const m = overlayLiveText(makeMessage({ status: "streaming", text: "La tâche est lancée.", liveTail: true, queueLead: "La tâche est lancée." }), "Résultat");
+    expect(m.text).toBe("La tâche est lancée.\n\nRésultat");
   });
 });

@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.106.0] — A reply streams on OpenClaw 2026.10.33 as the Control UI shows it
+
+Display release for instances on OpenClaw 2026.10.33; nothing changes on 2026.9.36. No
+breaking changes. **Deploy the Convex functions before the bridge**: the bridge now sends, with
+the text of a reply being written, fields only the new functions accept. The schema gains
+optional fields on messages, live texts and transcript rows, and one index on transcript rows,
+built at deploy. No data migration is needed. Reload the pages left open across the deploy: an
+older page shows a settled reply whole, but can show a reply being written on 2026.10.33
+imperfectly until it is reloaded.
+
+- **A reply streams on 2026.10.33 the way the OpenClaw Control UI shows it.** That gateway
+  removes from the live stream the part of a reply it has just recorded, and publishes the
+  recorded line first. Atrium used to rebuild one continuous text from both, and some orders of
+  events lost or repeated part of a reply. It now reads the recorded lines on the
+  conversation's own connection, in the gateway's order, and shows them, then the live text
+  exactly as the gateway sends it. A line and the text that replaces it change together, so no
+  part of a reply shows twice or goes missing while it streams — whichever part of the reply
+  the gateway records first. Gateways before 2026.10.33 keep the previous display, unchanged.
+- **A very long reply keeps streaming on 2026.10.33.** Once the text being written passes
+  400 KB, that reply shows its recorded lines and the live text without waiting for them, so a
+  part being recorded can disappear for a moment until its line is stored. The finished reply
+  is whole, and the next reply streams as above.
+- **Copies of a reply on 2026.10.33 carry the whole answer.** The archive export, the Markdown
+  export, the downloads and a fork take a finished reply as the conversation shows it — its
+  recorded lines, its attachments and its own text — and a group's Copy, Read aloud and quote
+  read it whole.
+
 ## [0.105.2] — OpenClaw 2026.10.33 corrections
 
 Corrective release for instances on OpenClaw 2026.10.33; nothing changes on 2026.9.36. No

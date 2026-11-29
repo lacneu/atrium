@@ -23,6 +23,7 @@ import { HttpConvexWriter, type FinalizeStatus } from "../src/convex-writer.js";
 import type { GatewayFrame } from "../src/providers/openclaw/openclaw-client.js";
 import { Normalizer } from "../src/providers/openclaw/normalizer.js";
 import { RunManager } from "../src/providers/openclaw/run-manager.js";
+import { RowLedger, type RowsMark } from "../src/providers/openclaw/row-ledger.js";
 import { loadCorpus, replay, RecordingWriter, type Fixture } from "./helpers/golden-corpus.js";
 
 const KEY = "agent:alice:atrium:chat:u:c1";
@@ -2295,5 +2296,199 @@ describe("the golden corpus — a completion never appears where the chat stream
     }
     // Measured: no golden fixture closes a turn before text its run then sends.
     expect(offered).toBe(0);
+  });
+});
+
+// CODEX 0.106.0 PASS 9: on 2026.10.33 a run's stream is its TAIL. Text it sends after its
+// bubble settled REPLACES the bubble's own text, with the repère of the frame that carried
+// it — the extension rule refused it, and the last text never recorded was lost.
+describe("queue mode: the tail a run sends after its bubble settled", () => {
+  class QueueWriter extends Writer {
+    readonly tails: Array<{ text: string; rows?: RowsMark }> = [];
+    override async completeSettledText(a: { messageId: string; runId: string; text: string; tail?: true; rows?: RowsMark }): Promise<boolean> {
+      if (a.tail !== true) return super.completeSettledText(a);
+      if (this.gate !== null) await this.gate;
+      this.tails.push({ text: a.text, ...(a.rows !== undefined ? { rows: a.rows } : {}) });
+      const s = this.settled.get(a.messageId);
+      if (s === undefined || s.runId !== a.runId) return false;
+      s.text = a.text;
+      return true;
+    }
+  }
+
+  it("« A. » recorded, the lifecycle error, then the flush « B. » and the terminal's display", async () => {
+    const writer = new QueueWriter();
+    const rm = new RunManager("c1", KEY, writer);
+    rm.setGatewayVersionSource(() => "2026.10.33");
+    const ledger = new RowLedger();
+    rm.setRowLedger(ledger);
+    let now = 1_000;
+    const feed = async (...frames: unknown[]) => {
+      for (const f of frames) await rm.feed(f, (now += 0.01));
+      await rm.completionsIdle();
+    };
+    await rm.beginTurn(now, "runA", { expectedSessionId: null });
+    await feed(agent("runA", 0, "lifecycle", { phase: "start" }), chatDelta("runA", 1, "A."));
+    ledger.note({ sessionKey: KEY, sessionId: "s-1", message: { ...msg("A."), __openclaw: { seq: 1, runId: "runA" } } });
+    await feed(lifecycleError("runA", 2));
+    expect(writer.settled.size).toBe(1);
+    await feed(
+      { type: "event", event: "chat", payload: { sessionKey: KEY, runId: "runA", seq: 3, state: "delta", replace: true, message: msg("B.") } },
+      {
+        type: "event",
+        event: "chat",
+        payload: {
+          sessionKey: KEY,
+          runId: "runA",
+          seq: 4,
+          state: "error",
+          errorMessage: "provider failed",
+          message: { role: "assistant", content: [{ type: "text", text: "A.\n\nB." }], openclawDisplayContent: [{ type: "text", text: "B." }] },
+        },
+      },
+    );
+    // The flush, then the terminal: it states the queue again, with its own repère.
+    expect(new Set(writer.tails.map((x) => x.text))).toEqual(new Set(["B."]));
+    expect(writer.tails.at(-1)!.rows).toEqual({ through: 1, needed: [{ runId: "runA", seq: 1 }] });
+    expect([...writer.settled.values()][0]!.text).toBe("B.");
+  });
+
+  function queueHarness() {
+    const writer = new QueueWriter();
+    const rm = new RunManager("c1", KEY, writer);
+    rm.setGatewayVersionSource(() => "2026.10.33");
+    const ledger = new RowLedger();
+    rm.setRowLedger(ledger);
+    let now = 1_000;
+    const feedOnly = async (...frames: unknown[]) => {
+      for (const f of frames) await rm.feed(f, (now += 0.01));
+    };
+    const feed = async (...frames: unknown[]) => {
+      await feedOnly(...frames);
+      await rm.completionsIdle();
+    };
+    const row = (seq: number, text: string) =>
+      ledger.note({ sessionKey: KEY, sessionId: "s-1", message: { ...msg(text), __openclaw: { seq, runId: "runA" } } });
+    const replace = (seq: number, text: string) => ({
+      type: "event",
+      event: "chat",
+      payload: { sessionKey: KEY, runId: "runA", seq, state: "delta", replace: true, message: text === "" ? { role: "assistant", content: [] } : msg(text) },
+    });
+    const retiredError = (seq: number, display: string) => ({
+      type: "event",
+      event: "chat",
+      payload: {
+        sessionKey: KEY,
+        runId: "runA",
+        seq,
+        state: "error",
+        errorMessage: "provider failed",
+        message: { role: "assistant", content: [{ type: "text", text: "whole" }], openclawDisplayContent: display === "" ? [] : [{ type: "text", text: display }] },
+      },
+    });
+    return { writer, rm, feed, feedOnly, row, replace, retiredError, now: () => now };
+  }
+
+  // CODEX 0.106.0 PASS 11: a terminal that retired the run states the queue — even empty, it
+  // is not a terminal that says nothing (the text held back is in a row by then).
+  it("a path held back at the close, its row recorded, then a retired terminal: the empty queue", async () => {
+    const h = queueHarness();
+    await h.rm.beginTurn(h.now(), "runA", { expectedSessionId: null });
+    await h.feed(agent("runA", 0, "lifecycle", { phase: "start" }), chatDelta("runA", 1, "/tmp/x"), lifecycleError("runA", 2));
+    h.row(2, "/tmp/x");
+    await h.feed(h.replace(3, ""), h.retiredError(4, ""));
+    expect(h.writer.tails.at(-1)).toEqual({ text: "", rows: { through: 2, needed: [{ runId: "runA", seq: 2 }] } });
+  });
+
+  // CODEX 0.106.0 PASS 11: the same text with a newer repère is another write.
+  it("the same tail offered again with a newer repère while the first write is in flight: written with it", async () => {
+    const h = queueHarness();
+    await h.rm.beginTurn(h.now(), "runA", { expectedSessionId: null });
+    await h.feed(agent("runA", 0, "lifecycle", { phase: "start" }), chatDelta("runA", 1, "A."));
+    h.row(2, "A.");
+    await h.feed(lifecycleError("runA", 3));
+    let open!: () => void;
+    h.writer.gate = new Promise<void>((r) => (open = r));
+    await h.feedOnly(h.replace(4, "B."));
+    h.row(5, "B.");
+    await h.feedOnly(h.replace(6, "B."), h.retiredError(7, "B."));
+    h.writer.gate = null;
+    open();
+    await h.rm.completionsIdle();
+    expect(h.writer.tails.at(-1)).toEqual({ text: "B.", rows: { through: 5, needed: [{ runId: "runA", seq: 2 }, { runId: "runA", seq: 5 }] } });
+  });
+
+  // CODEX 0.106.0 PASS 12: the terminal with no message while the flush's write is unanswered
+  // states the tail OFFERED last, never the one acknowledged before it.
+  it("the flush « A. More. » unanswered, then a terminal with no message: « A. More. » stays", async () => {
+    const h = queueHarness();
+    await h.rm.beginTurn(h.now(), "runA", { expectedSessionId: null });
+    await h.feed(agent("runA", 0, "lifecycle", { phase: "start" }), chatDelta("runA", 1, "A."), lifecycleError("runA", 2));
+    let open!: () => void;
+    h.writer.gate = new Promise<void>((r) => (open = r));
+    await h.feedOnly(h.replace(3, "A. More."), chatError("runA", 4, "provider failed"));
+    h.writer.gate = null;
+    open();
+    await h.rm.completionsIdle();
+    expect(h.writer.tails.at(-1)?.text).toBe("A. More.");
+    expect([...h.writer.settled.values()][0]!.text).toBe("A. More.");
+  });
+
+  // CODEX 0.106.0 PASS 13: a flush equal to the text acknowledged still ends what was held
+  // back at the close — the queue is that text now.
+  it("« A.\n\n/tmp/x » closed on « A. », a flush « A. », then a terminal with no message: « A. »", async () => {
+    const h = queueHarness();
+    await h.rm.beginTurn(h.now(), "runA", { expectedSessionId: null });
+    await h.feed(agent("runA", 0, "lifecycle", { phase: "start" }), chatDelta("runA", 1, "A.\n\n/tmp/x"), lifecycleError("runA", 2));
+    expect([...h.writer.settled.values()][0]!.text).toBe("A.");
+    h.row(2, "/tmp/x");
+    await h.feed(h.replace(3, "A."), chatError("runA", 4, "provider failed"));
+    expect([...h.writer.settled.values()][0]!.text).toBe("A.");
+    expect(h.writer.tails.every((x) => !x.text.includes("/tmp/x"))).toBe(true);
+  });
+
+  // CODEX 0.106.0 PASS 14: a withdrawal reuses the run's seq; after the close it is fresh too.
+  it("two `replace` at the same seq after the close, the second emptying: the empty queue", async () => {
+    const h = queueHarness();
+    await h.rm.beginTurn(h.now(), "runA", { expectedSessionId: null });
+    await h.feed(agent("runA", 0, "lifecycle", { phase: "start" }), chatDelta("runA", 1, "A.\n\n/tmp/x"), lifecycleError("runA", 2));
+    await h.feed(h.replace(2, "A."));
+    h.row(1, "A.");
+    await h.feed(h.replace(2, ""), chatError("runA", 3, "provider failed"));
+    expect(h.writer.tails.at(-1)?.text).toBe("");
+  });
+
+  // CODEX 0.106.0 PASS 38: a resumed turn never read its tail; closed early, a terminal that
+  // states nothing never replaces what the bubble holds with "".
+  it("a resumed turn closed on its lifecycle error, then a terminal with no message: no completion", () => {
+    const n = new Normalizer(KEY);
+    n.setGatewayVersionSource(() => "2026.10.33");
+    n.beginTurn(1);
+    n.noteRunStarted("runA", 1);
+    n.noteResumedTail();
+    n.feed(lifecycleError("runA", 2), 1);
+    expect(n.settledCompletion(chatError("runA", 3, "provider failed"))).toBeNull();
+  });
+
+  // CODEX 0.106.0 PASS 10: the close keeps a path's tail back until it is stable; a terminal
+  // with no message must still hand it over.
+  it("a path held back at the close, then a terminal with no message: the whole text", async () => {
+    const writer = new QueueWriter();
+    const rm = new RunManager("c1", KEY, writer);
+    rm.setGatewayVersionSource(() => "2026.10.33");
+    rm.setRowLedger(new RowLedger());
+    let now = 1_000;
+    const feed = async (...frames: unknown[]) => {
+      for (const f of frames) await rm.feed(f, (now += 0.01));
+      await rm.completionsIdle();
+    };
+    await rm.beginTurn(now, "runA", { expectedSessionId: null });
+    await feed(agent("runA", 0, "lifecycle", { phase: "start" }), chatDelta("runA", 1, "The log is in /tmp/x"), lifecycleError("runA", 2));
+    const settledText = [...writer.settled.values()][0]!.text;
+    await feed(chatError("runA", 3, "provider failed"));
+    const after = [...writer.settled.values()][0]!.text;
+    expect(after).toBe("The log is in /tmp/x");
+    // The case is real only if the close held something back.
+    expect(settledText).not.toBe("The log is in /tmp/x");
   });
 });

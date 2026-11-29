@@ -1,25 +1,31 @@
 /**
- * THE LIVE STREAM EMPTIED — a text the gateway recorded is not a text it took back.
+ * QUEUE MODE — from OpenClaw 2026.10.33 a run's live stream is its TAIL.
  *
- * From OpenClaw 2026.10.33 the gateway withdraws from a run's chat buffer the text it has
- * just recorded in the transcript (src/gateway/server-chat-transcript-publication.ts
- * `retireTranscript`, src/gateway/server-chat-buffer.ts `bufferVisibleText`): the `chat`
- * delta that follows is `replace: true` and carries the tail not recorded yet — nothing,
- * on every turn of the bench. The terminal still carries the complete text
- * (src/gateway/server-chat.ts `emitChatTerminal`). On the wire that delta is the one a
- * real retraction sends (src/gateway/server-chat.agent-events.test.ts, "retracts a visible
- * item replaced by NO_REPLY with a 0 ms flush").
+ * The gateway withdraws from a run's chat buffer the text it has just recorded in the
+ * transcript (src/gateway/server-chat-transcript-publication.ts `retireTranscript`,
+ * src/gateway/server-chat-buffer.ts `bufferVisibleText`): the `chat` delta that follows is
+ * `replace: true` and carries the tail not recorded yet — nothing, on every turn of the
+ * bench. A terminal states that tail in `openclawDisplayContent` beside the run's complete
+ * `content` (src/gateway/server-chat.ts `emitChatTerminal`), and `chat.history`'s
+ * `inFlightRun.text` is the tail too (src/gateway/chat-inflight-snapshot.ts).
  *
- * A live bubble has one carrier, its live text (convex/stream.ts `setSnapshot`,
- * src/chat/useConvexChatRuntime.ts): written as it arrived, the emptying blanked the
- * answer on screen from that delta to the terminal — 22 to 732 ms on the bench run
- * 2026-11-24T22-39-08-086Z, at the end of every turn.
- *
- * Each link has its test here: the reader of the transcript event (TranscriptShadow), the
- * run manager's hand-over, the normalizer's rules (hand-built frames, said so), and the
- * whole chain replayed on frames captured on that run in their arrival order across the
- * two sockets (fixtures/retired-live-text-frames.json) against a writer that holds the
- * live text as Convex does.
+ * The Control UI keeps two carriers — its durable rows and its stream — and replaces the
+ * stream on every `replace` (ui/src/pages/chat/chat-gateway.ts:442-457). The bridge does
+ * the same and composes nothing: the bubble's live text is the stream as given, every
+ * write says so (`tail: true`), and Convex shows the run's rows before it. What is pinned
+ * here, link by link:
+ *  - the four turns captured on that gateway (fixtures/retired-live-text-frames.json),
+ *    replayed in their real arrival order across the two sockets, with and without the
+ *    transcript's rows: the writer receives exactly the stream, and the same writes either
+ *    way;
+ *  - the terminal: the tail as its text, `retired` and `complete` when the gateway retired
+ *    part of the run, and a replacement the socket lost covered by it;
+ *  - the steer cut: written only once the rows received before the steer's row are applied,
+ *    on the copy of that row that names its target (the row is broadcast twice), then the
+ *    stream opens the new segment;
+ *  - a restart and a re-read of `inFlightRun`: written as replacements;
+ *  - the writer's wire: the fields ride a queue-mode write only;
+ *  - every gateway before 2026.10.33, and an unknown one: cumulative, unchanged.
  */
 
 import { readFileSync } from "node:fs";
@@ -27,103 +33,121 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
+import {
+  HttpConvexWriter,
+  type FinalTextOpts,
+  type FinalizeStatus,
+  type LiveTextOpts,
+} from "../src/convex-writer.js";
 import type { SnapshotSource } from "../src/core/snapshot-source.js";
-import type { FinalizeStatus } from "../src/convex-writer.js";
 import { LiveTextBaselines } from "../src/providers/openclaw/live-text-baseline.js";
-import { Normalizer, type BridgeEvent } from "../src/providers/openclaw/normalizer.js";
-import type { GatewayFrame } from "../src/providers/openclaw/openclaw-client.js";
+import {
+  Normalizer,
+  liveTextIsTail,
+  sanitizeDisplay,
+  type BridgeEvent,
+} from "../src/providers/openclaw/normalizer.js";
+import { OpenClawConnection, type GatewayFrame } from "../src/providers/openclaw/openclaw-client.js";
 import { RunManager } from "../src/providers/openclaw/run-manager.js";
+import { liveStableLength } from "../src/providers/openclaw/sanitize.js";
 import {
   TranscriptShadow,
   type SessionEventListener,
+  type TranscriptApply,
 } from "../src/providers/openclaw/transcript-shadow.js";
-import {
-  drainDeadlines,
-  loadCorpus,
-  replay,
-  RecordingWriter,
-} from "./helpers/golden-corpus.js";
+import { drainDeadlines, loadCorpus, replay, RecordingWriter } from "./helpers/golden-corpus.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+/** The gateway these turns are read from: the first whose stream is the tail. */
+const GATEWAY = "2026.10.33";
 
-// --- The live text, as Convex holds it ------------------------------------------------
+// --- What the writer is asked, call by call --------------------------------------------
 
-interface Shown {
-  messageId: string;
-  text: string;
-  /** What wrote it. */
-  by: "appendDelta" | "setSnapshot" | "finalize";
-  source?: SnapshotSource;
-  /** The snapshot declared it may shorten the text (`replace`). */
-  declared?: true;
-}
+type Write =
+  | { call: "appendDelta"; messageId: string; text: string; opts?: LiveTextOpts }
+  | {
+      call: "setSnapshot";
+      messageId: string;
+      text: string;
+      replace?: boolean;
+      source?: SnapshotSource;
+      opts?: LiveTextOpts;
+    }
+  | { call: "finalize"; messageId: string; status: FinalizeStatus; text: string; opts?: FinalTextOpts }
+  | { call: "splitSegment"; messageId: string; afterMessageId: string | null; text?: string; opts?: LiveTextOpts };
 
-/** One bubble's live text under Convex's rules (convex/stream.ts): a delta appends, a
- *  snapshot replaces unless it is shorter and undeclared (refused), a finalize sets the
- *  text. `states` is every text a reader could have seen, in order. */
-class LiveBubbles extends RecordingWriter {
-  readonly text = new Map<string, string>();
-  readonly states: Shown[] = [];
-  readonly refused: Array<{ oldLen: number; newLen: number; source?: SnapshotSource }> = [];
-  readonly finals = new Map<string, { status: FinalizeStatus; text: string }>();
-
+/** Every live-text write, with its arguments, and the live text each bubble then holds
+ *  (a delta appends, a snapshot replaces — what Convex holds before its own rules). */
+class Wire extends RecordingWriter {
+  readonly writes: Write[] = [];
+  readonly live = new Map<string, string>();
+  constructor(readonly log: string[] = []) {
+    super();
+  }
   override async startAssistant(chatId: string, runId: string | null): Promise<string> {
     const id = await super.startAssistant(chatId, runId);
-    this.text.set(id, "");
+    this.live.set(id, "");
     return id;
   }
-  override async appendDelta(messageId: string, text: string): Promise<void> {
-    await super.appendDelta(messageId, text);
-    const next = (this.text.get(messageId) ?? "") + text;
-    this.text.set(messageId, next);
-    this.states.push({ messageId, text: next, by: "appendDelta" });
+  override async appendDelta(messageId: string, text: string, opts?: LiveTextOpts): Promise<void> {
+    this.writes.push({ call: "appendDelta", messageId, text, ...(opts ? { opts } : {}) });
+    this.live.set(messageId, (this.live.get(messageId) ?? "") + text);
+    this.log.push(`delta:${text}`);
   }
   override async setSnapshot(
     messageId: string,
     text: string,
     replace?: boolean,
     source?: SnapshotSource,
+    opts?: LiveTextOpts,
   ): Promise<boolean> {
-    const held = this.text.get(messageId) ?? "";
-    if (replace !== true && text.length < held.length) {
-      this.refused.push({ oldLen: held.length, newLen: text.length, source });
-      return false;
-    }
-    this.text.set(messageId, text);
-    this.states.push({
+    this.writes.push({ call: "setSnapshot", messageId, text, replace, source, ...(opts ? { opts } : {}) });
+    this.live.set(messageId, text);
+    this.log.push(`snapshot:${messageId}:${text}`);
+    return true;
+  }
+  override async finalize(
+    messageId: string,
+    status: FinalizeStatus,
+    text: string,
+    _error?: string | null,
+    _kind?: string | null,
+    opts?: FinalTextOpts & Record<string, unknown>,
+  ): Promise<void> {
+    const { tail, retired, complete, keepText } = opts ?? {};
+    const queue: FinalTextOpts = {
+      ...(tail ? { tail } : {}),
+      ...(retired ? { retired } : {}),
+      ...(complete !== undefined ? { complete } : {}),
+      ...(keepText ? { keepText } : {}),
+    };
+    this.writes.push({
+      call: "finalize",
       messageId,
+      status,
       text,
-      by: "setSnapshot",
-      source,
-      ...(replace === true ? { declared: true as const } : {}),
+      ...(Object.keys(queue).length > 0 ? { opts: queue } : {}),
     });
-    return super.setSnapshot(messageId, text);
+    this.log.push(`finalize:${messageId}:${text}`);
   }
-  override async finalize(messageId: string, status: FinalizeStatus, text: string): Promise<void> {
-    await super.finalize(messageId, status, text);
-    this.finals.set(messageId, { status, text });
-    this.states.push({ messageId, text, by: "finalize" });
+  /** The writes to one bubble. */
+  of(messageId: string): Write[] {
+    return this.writes.filter((w) => w.messageId === messageId);
   }
+}
 
-  /** The live states of one bubble, up to (not including) its finalize. */
-  live(messageId: string): Shown[] {
-    const own = this.states.filter((s) => s.messageId === messageId);
-    const end = own.findIndex((s) => s.by === "finalize");
-    return end === -1 ? own : own.slice(0, end);
-  }
-
-  /** Bubbles that showed a text and then nothing while still live: `[messageId, index]`.
-   *  A compaction reset empties a bubble on purpose (the attempt is abandoned). */
-  blanked(): Array<[string, number]> {
-    const out: Array<[string, number]> = [];
-    for (const id of this.text.keys()) {
-      let seen = false;
-      this.live(id).forEach((s, i) => {
-        if (s.text.trim() !== "") seen = true;
-        else if (seen && s.source !== "compaction_reset") out.push([id, i]);
-      });
-    }
-    return out;
+/** A writer that also cuts (convex/stream.ts `splitSegment`): the next segment is a new
+ *  bubble. */
+class CuttingWire extends Wire {
+  async splitSegment(
+    messageId: string,
+    afterMessageId: string | null,
+    text?: string,
+    opts?: LiveTextOpts,
+  ): Promise<string | null> {
+    this.writes.push({ call: "splitSegment", messageId, afterMessageId, text, ...(opts ? { opts } : {}) });
+    this.log.push(`split:${messageId}:${JSON.stringify(text)}`);
+    return this.startAssistant("chat-1", null);
   }
 }
 
@@ -152,8 +176,7 @@ const SENT = ["longReply", "toolsThenReply", "rowAfterEmptying"] as const;
 const payloadOf = (e: CapturedEntry): Record<string, unknown> =>
   (e.frame as { payload: Record<string, unknown> }).payload;
 
-function messageText(message: unknown): string {
-  const content = (message as { content?: unknown } | null | undefined)?.content;
+function textOf(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content
@@ -161,18 +184,52 @@ function messageText(message: unknown): string {
     .map((b) => b.text ?? "")
     .join("");
 }
+const messageText = (message: unknown): string =>
+  textOf((message as { content?: unknown } | null | undefined)?.content);
 
-/** The reconciler of the turn's session, as session.ts wires it: its `session.message`
- *  listener and the hand-over of each recorded assistant row to the run manager. */
-function shadowFor(sessionKey: string, manager: RunManager) {
+/** What the Control UI's stream holds after each entry (`chatStream`): a delta's
+ *  `message`, whatever its length; a terminal's display message
+ *  (src/shared/assistant-display-content.ts `projectAssistantDisplayContent`). The
+ *  frames are projected by the connection's baselines first, as the bridge's are. */
+function controlUiStream(turn: CapturedTurn): string[] {
+  const baselines = new LiveTextBaselines();
+  let stream = "";
+  return turn.entries.map((entry) => {
+    if (entry.socket !== "conversation" || entry.frame.event !== "chat") return stream;
+    const p = (baselines.project(entry.frame).frame as { payload: Record<string, unknown> }).payload;
+    const m = p.message as Record<string, unknown> | undefined;
+    if (p.state === "delta" && m !== undefined) stream = messageText(m);
+    if (p.state === "final") {
+      stream =
+        m === undefined
+          ? ""
+          : Array.isArray(m.openclawDisplayContent)
+            ? textOf(m.openclawDisplayContent)
+            : messageText(m);
+    }
+    return stream;
+  });
+}
+
+/** The live text a write of `stream` shows (normalizer.ts `applyVisible`: sanitized, cut
+ *  before a tail the sanitizer may still rewrite). */
+const liveOf = (stream: string, sessionKey: string): string =>
+  sanitizeDisplay(stream.slice(0, liveStableLength(stream)), sessionKey);
+
+/** The reconciler of the turn's session, as session.ts wires it. `apply` is Convex. */
+function shadowFor(
+  sessionKey: string,
+  manager: RunManager,
+  apply: (report: TranscriptApply) => Promise<void> = async () => {},
+  foreground: string | null = null,
+) {
   let listener: SessionEventListener | null = null;
-  const noted: Promise<void>[] = [];
-  const rows: Array<{ runId?: string; seq: number }> = [];
+  const cuts: Promise<void>[] = [];
   const shadow = new TranscriptShadow({
     chatId: "c1",
     sessionKey,
     readHistory: async () => ({ kind: "delta", messages: [], deltaCursor: "c:1", sessionInfo: {} }),
-    apply: async () => {},
+    apply,
     events: {
       attach: (_key, l) => {
         listener = l;
@@ -181,9 +238,11 @@ function shadowFor(sessionKey: string, manager: RunManager) {
         };
       },
     },
-    onAssistantRow: (row) => {
-      rows.push({ runId: row.runId, seq: row.seq });
-      noted.push(manager.onAssistantRow(row));
+    ...(foreground === null
+      ? {}
+      : { foregroundRunId: () => foreground, foregroundRunIds: () => [foreground] }),
+    onUserRow: (row, rowsBefore) => {
+      cuts.push(manager.onUserRow(row, rowsBefore));
     },
     sleep: async () => {},
     now: () => 1000,
@@ -191,29 +250,27 @@ function shadowFor(sessionKey: string, manager: RunManager) {
   });
   shadow.configure({});
   return {
-    rows,
-    async message(payload: Record<string, unknown>): Promise<void> {
-      listener!.onSessionMessage(payload);
-      await Promise.all(noted.splice(0));
-    },
-    close: () => shadow.close(),
+    shadow,
+    cuts,
+    message: (payload: Record<string, unknown>) => listener!.onSessionMessage(payload),
   };
 }
 
 /** Replay one captured turn through the connection's live-text baselines, the run
  *  manager, the normalizer and the sink, on the captured clock and in the captured order
  *  of the two sockets. `rows: false` is the bridge that never hears the transcript (the
- *  session-events subscription is down, or the projection is off). */
+ *  first turn after a bridge restart: lot-0 bench, 4 catalogues out of 4). */
 async function replayTurn(turn: CapturedTurn, opts: { rows: boolean }) {
-  const writer = new LiveBubbles();
+  const writer = new Wire();
   const manager = new RunManager("chat-retired", turn.sessionKey, writer);
+  manager.setGatewayVersionSource(() => turn.gatewayVersion);
   const baselines = new LiveTextBaselines();
-  const shadow = shadowFor(turn.sessionKey, manager);
+  const shadow = shadowFor(turn.sessionKey, manager, async () => {}, turn.runId);
   const base = turn.entries[0]!.receivedAt;
   const at = (e: CapturedEntry): number => 1000 + (e.receivedAt - base) / 1000;
   manager.armReplayBuffer();
   await manager.beginTurn(at(turn.entries[0]!), turn.runId);
-  /** The text shown right after each captured frame was read. */
+  /** The live text shown right after each captured entry was read. */
   const afterEntry: string[] = [];
   let now = at(turn.entries[0]!);
   for (const entry of turn.entries) {
@@ -222,14 +279,15 @@ async function replayTurn(turn: CapturedTurn, opts: { rows: boolean }) {
     if (entry.socket === "conversation") {
       await manager.feed(baselines.project(entry.frame).frame, now);
     } else if (opts.rows) {
-      await shadow.message(payloadOf(entry));
+      shadow.message(payloadOf(entry));
+      await shadow.shadow.idle();
     }
-    afterEntry.push([...writer.text.values()].at(-1) ?? "");
+    afterEntry.push([...writer.live.values()].at(-1) ?? "");
   }
   await drainDeadlines(manager, now);
   await manager.completionsIdle();
-  shadow.close();
-  return { writer, afterEntry, rows: shadow.rows };
+  shadow.shadow.close();
+  return { writer, afterEntry };
 }
 
 /** Index of the turn's emptying delta and of its final among the entries. */
@@ -249,24 +307,21 @@ function landmarks(turn: CapturedTurn): { emptying: number; final: number; compl
 }
 
 describe("captured on 2026.10.33 — the turn replayed in its arrival order", () => {
-  it("the capture holds what it is replayed for: an emptying delta, then a complete final", () => {
+  it("the capture holds what it is replayed for: an emptying delta, then a final whose display tail is empty", () => {
     for (const name of TURNS) {
       const turn = CAPTURED[name];
+      expect(turn.gatewayVersion, name).toBe(GATEWAY);
       const { emptying, final, complete } = landmarks(turn);
       expect(emptying, name).toBeGreaterThan(0);
       expect(final, name).toBeGreaterThan(emptying);
       expect(complete.trim(), name).not.toBe("");
-      const delta = payloadOf(turn.entries[emptying]!);
-      expect(delta.deltaText, name).toBe("");
-      // 22 to 732 ms on the whole run; these four are 26 to 155 ms.
-      const gap = turn.entries[final]!.receivedAt - turn.entries[emptying]!.receivedAt;
-      expect(gap, name).toBeGreaterThanOrEqual(20);
+      expect(payloadOf(turn.entries[emptying]!).deltaText, name).toBe("");
       // The terminal says so itself: a complete `content`, and a display tail that holds
       // no text (a widget turn keeps its canvas block there).
       const display = (payloadOf(turn.entries[final]!).message as { openclawDisplayContent?: unknown })
         .openclawDisplayContent;
       expect(Array.isArray(display), name).toBe(true);
-      expect(messageText({ content: display }), name).toBe("");
+      expect(textOf(display), name).toBe("");
     }
   });
 
@@ -277,7 +332,7 @@ describe("captured on 2026.10.33 — the turn replayed in its arrival order", ()
       const row = turn.entries.findLastIndex(
         (e) =>
           e.socket === "session-events" &&
-          messageText((payloadOf(e).message as { content?: unknown }) ?? null).trim() !== "" &&
+          messageText(payloadOf(e).message).trim() !== "" &&
           (payloadOf(e).message as { role?: string }).role === "assistant",
       );
       return row - emptying;
@@ -290,113 +345,108 @@ describe("captured on 2026.10.33 — the turn replayed in its arrival order", ()
   for (const rows of [true, false]) {
     const mode = rows ? "with the transcript's rows" : "without the transcript's rows";
     for (const name of SENT) {
-      it(`${name}, ${mode}: at no observable instant is the bubble empty, shortened or doubled`, async () => {
+      it(`${name}, ${mode}: the writer receives exactly the stream, every write in queue mode`, async () => {
         const turn = CAPTURED[name];
         const { emptying, final, complete } = landmarks(turn);
+        const ui = controlUiStream(turn);
         const { writer, afterEntry } = await replayTurn(turn, { rows });
-        expect(writer.text.size, "one bubble").toBe(1);
-        const [id] = [...writer.text.keys()] as [string];
-        const live = writer.live(id);
-        expect(live.length).toBeGreaterThan(0);
-
-        // Never empty once a text was shown.
-        expect(writer.blanked()).toEqual([]);
-        // Never shortened: each text a reader saw is the previous one, extended.
-        for (let i = 1; i < live.length; i++) {
-          expect(live[i]!.text.startsWith(live[i - 1]!.text), `state ${i} of ${name}`).toBe(true);
+        expect(writer.live.size, "one bubble").toBe(1);
+        const [id] = [...writer.live.keys()] as [string];
+        // After every frame up to the terminal, the bubble's live text is the Control
+        // UI's stream — nothing added to it, nothing cut from it.
+        for (let i = 0; i < final; i++) {
+          expect(afterEntry[i], `after entry ${i} of ${name}`).toBe(liveOf(ui[i]!, turn.sessionKey));
         }
-        // Never doubled: every text a reader saw is the beginning of the complete answer.
-        const end = writer.finals.get(id)!;
-        expect(end.status).toBe("complete");
-        for (const [i, s] of live.entries()) {
-          expect(end.text.startsWith(s.text), `state ${i} of ${name}`).toBe(true);
-        }
-        expect(writer.refused).toEqual([]);
-        // WHICH rule kept the text. With the row, the text changed carrier: nothing about
-        // it is rewritten, and the final lands as on a gateway that never withdrew it.
-        // Without it, the emptying is carried by the write that replaces the text shown.
-        expect(live.filter((s) => s.declared).length, "declared rewrites").toBe(rows ? 0 : 1);
-
-        // The window itself, frame by frame: from the emptying delta up to the final the
-        // bubble shows what it showed just before the delta.
-        const before = afterEntry[emptying - 1]!;
-        expect(before.trim()).not.toBe("");
-        for (let i = emptying; i < final; i++) {
-          expect(afterEntry[i], `after frame ${i} of ${name}`).toBe(before);
-        }
-        // …and that text is the complete answer the terminal then states (a `MEDIA:` line
-        // is held back while live and leaves at the final).
-        expect(complete.startsWith(before.trimEnd())).toBe(true);
+        // The bubble enters queue mode as it opens — before any row of its run can be
+        // stored — with an empty, undeclared live text; then the emptying is written as it
+        // comes: declared, empty, in queue mode.
+        expect(afterEntry[emptying - 1]!.trim()).not.toBe("");
+        expect(writer.of(id).filter((w) => w.call === "setSnapshot" && w.text === "")).toEqual([
+          { call: "setSnapshot", messageId: id, text: "", replace: false, source: undefined, opts: { tail: true } },
+          {
+            call: "setSnapshot",
+            messageId: id,
+            text: "",
+            replace: true,
+            source: "chat_delta_replace",
+            opts: { tail: true },
+          },
+        ]);
+        // The terminal: its display tail, and the run's whole text beside it.
+        expect(writer.of(id).at(-1)).toEqual({
+          call: "finalize",
+          messageId: id,
+          status: "complete",
+          text: "",
+          opts: { tail: true, retired: true, complete: sanitizeDisplay(complete, turn.sessionKey) },
+        });
+        // …the opening first of all.
+        expect(writer.of(id)[0]).toMatchObject({ call: "setSnapshot", text: "", replace: false });
+        // Every write says it is a tail.
+        for (const w of writer.writes) expect(w.opts?.tail, `${w.call} of ${name}`).toBe(true);
       });
     }
   }
 
-  it("the row reaches the run manager through the reconciler, once per visible text row of the run", async () => {
-    // toolsThenReply: two tool-call rows (not visible), tool results, then the text row.
-    const { rows } = await replayTurn(CAPTURED.toolsThenReply, { rows: true });
-    expect(rows).toEqual([{ runId: CAPTURED.toolsThenReply.runId, seq: 44 }]);
-  });
+  for (const name of SENT) {
+    it(`${name}: the rows change nothing the bridge writes (no text is composed from them)`, async () => {
+      const turn = CAPTURED[name];
+      const withRows = await replayTurn(turn, { rows: true });
+      const without = await replayTurn(turn, { rows: false });
+      expect(withRows.writer.writes).toEqual(without.writer.writes);
+    });
+  }
 
   // Two `message`-tool sends are recorded mid-run as VISIBLE rows of the run (delivery
-  // mirrors) and withdraw nothing from the stream; the run's own answer streams after
-  // them, is recorded, and only then is the stream emptied. The mirrors (seq 150, 156) are
-  // the gateway's rows, not the stream's: only the model's own message (158) is handed
-  // over as a record of the live text.
-  it("messageToolRows: mirror rows recorded mid-run are not records of the stream, and the answer keeps its text once recorded", () => {
+  // mirrors, seq 150 and 156) and withdraw nothing from the stream; the run's own answer
+  // streams after them, is recorded (158), and only then is the stream emptied.
+  it("messageToolRows, at the normalizer: the stream as given, the mirrors withdraw nothing", () => {
     const turn = CAPTURED.messageToolRows;
     const { emptying, final, complete } = landmarks(turn);
+    const ui = controlUiStream(turn);
     const n = new Normalizer(turn.sessionKey, null);
+    n.setGatewayVersionSource(() => turn.gatewayVersion);
     const baselines = new LiveTextBaselines();
     const base = turn.entries[0]!.receivedAt;
     n.beginTurn(1000);
     n.noteRunStarted(turn.runId, 1000);
-    const noted: number[] = [];
-    let listener: SessionEventListener | null = null;
-    const shadow = new TranscriptShadow({
-      chatId: "c1",
-      sessionKey: turn.sessionKey,
-      readHistory: async () => ({ kind: "delta", messages: [], deltaCursor: "c:1", sessionInfo: {} }),
-      apply: async () => {},
-      events: { attach: (_k, l) => ((listener = l), () => undefined) },
-      onAssistantRow: (row) => {
-        noted.push(row.seq);
-        n.noteAssistantRowRecorded([row.runId!], row.seq);
-      },
-      sleep: async () => {},
-      now: () => 1000,
-      log: () => {},
-    });
-    shadow.configure({});
-    const shownAfter: string[] = [];
-    const empties: number[] = [];
+    const writes: Array<{ i: number; e: BridgeEvent }> = [];
     turn.entries.forEach((entry, i) => {
-      if (entry.socket === "session-events") listener!.onSessionMessage(payloadOf(entry));
-      else {
-        const events = n.feed(baselines.project(entry.frame).frame, 1000 + (entry.receivedAt - base) / 1000);
-        if (events.some((e) => e.type === "message.snapshot" && e.text === "")) empties.push(i);
+      if (entry.socket !== "conversation") return;
+      const events = n.feed(baselines.project(entry.frame).frame, 1000 + (entry.receivedAt - base) / 1000);
+      for (const e of events) {
+        if (e.type === "message.snapshot" || e.type === "message.delta" || e.type === "message.final") {
+          writes.push({ i, e });
+        }
       }
-      shownAfter.push(n.text);
     });
-    shadow.close();
     const mirrors = turn.entries
       .filter((e) => e.socket === "session-events")
       .map((e) => payloadOf(e))
       .filter((p) => (p.message as { model?: string }).model === "delivery-mirror")
       .map((p) => p.messageSeq);
     expect(mirrors).toEqual([150, 156]);
-    expect(noted).toEqual([158]);
-    expect(empties).toEqual([]);
-    const before = shownAfter[emptying - 1]!;
-    expect(before).toBe(complete);
-    for (let i = emptying; i <= final; i++) expect(shownAfter[i], `after frame ${i}`).toBe(before);
+    expect(writes.length).toBeGreaterThan(3);
+    for (const { i, e } of writes) {
+      expect(e.tail, `write after entry ${i}`).toBe(true);
+      if (e.type === "message.snapshot") expect(e.text, `after entry ${i}`).toBe(liveOf(ui[i]!, turn.sessionKey));
+    }
+    expect(writes.filter(({ e }) => e.type === "message.snapshot" && e.text === "").map(({ i }) => i)).toEqual([
+      emptying,
+    ]);
+    const end = writes.at(-1)!;
+    expect(end.i).toBe(final);
+    expect(end.e).toMatchObject({ type: "message.final", text: "", retired: true, complete });
   });
 });
 
-describe("golden corpus 2026.10.33 — every scenario of the validated run", () => {
-  const corpus = loadCorpus().filter((fx) => fx.version === "2026.10.33");
+describe("golden corpora — the mode follows the gateway", () => {
+  const corpus = loadCorpus();
+  const queue = corpus.filter((fx) => fx.version === GATEWAY);
+  const cumulative = corpus.filter((fx) => fx.version !== GATEWAY);
 
-  it("holds the emptying delta in most scenarios (non-vacuity)", () => {
-    const withEmptying = corpus.filter((fx) =>
+  it("non-vacuity: 2026.10.33 holds the emptying delta in most scenarios; every older version is cumulative", () => {
+    const withEmptying = queue.filter((fx) =>
       fx.entries.some((e) => {
         const f = e.frame as { event?: string; payload?: Record<string, unknown> };
         return (
@@ -407,30 +457,48 @@ describe("golden corpus 2026.10.33 — every scenario of the validated run", () 
         );
       }),
     );
-    expect(corpus.length).toBeGreaterThan(20);
+    expect(queue.length).toBeGreaterThan(20);
     expect(withEmptying.length).toBeGreaterThan(20);
+    expect(cumulative.length).toBeGreaterThan(100);
+    for (const fx of cumulative) expect(liveTextIsTail(fx.header.gatewayVersion), fx.version).toBe(false);
   });
 
-  for (const fx of corpus) {
-    it(`${fx.header.scenario}: no bubble goes empty after showing a text`, async () => {
-      const writer = await replay(fx, new LiveBubbles());
-      expect(writer.blanked()).toEqual([]);
+  for (const fx of queue) {
+    it(`2026.10.33/${fx.header.scenario}: every live-text write is a tail, and only a replacement shortens one`, async () => {
+      const writer = await replay(fx, new Wire());
+      expect(writer.writes.length).toBeGreaterThan(0);
+      const shown = new Map<string, string>();
+      for (const w of writer.writes) {
+        expect(w.opts?.tail, w.call).toBe(true);
+        if (w.call === "setSnapshot") {
+          if (w.text.length < (shown.get(w.messageId) ?? "").length) {
+            expect(w.replace, "a shrink is declared").toBe(true);
+          }
+          shown.set(w.messageId, w.text);
+        }
+      }
     });
   }
+
+  it("every version before 2026.10.33: not one write carries a queue-mode field", async () => {
+    for (const fx of cumulative) {
+      const writer = await replay(fx, new Wire());
+      for (const w of writer.writes) {
+        expect(w.opts, `${fx.version}/${fx.header.scenario} ${w.call}`).toBeUndefined();
+      }
+    }
+  });
 });
 
-// --- The normalizer's rules, on hand-built frames --------------------------------------
-//
-// Hand-built in the shapes captured above and in upstream's own wire tests
-// (src/gateway/server-chat.wire.test.ts "replaces committed live text and preserves an
-// indented tail": text, recording, `replace: true` tail, appends, complete final).
+// --- The normalizer, on hand-built frames in upstream's wire shape ---------------------
 
-describe("normalizer — an emptied stream (hand-built frames)", () => {
+describe("normalizer — queue mode (hand-built frames)", () => {
   const SK = "agent:main:atrium:chat:u-1:c-1";
   const RUN = "webchat-run-1";
 
-  function turn(): { n: Normalizer; at: () => number } {
+  function turn(version: string | null = GATEWAY): { n: Normalizer; at: () => number } {
     const n = new Normalizer(SK, null);
+    n.setGatewayVersionSource(() => version);
     let now = 1000;
     n.beginTurn(now);
     n.noteRunStarted(RUN, now);
@@ -449,16 +517,22 @@ describe("normalizer — an emptied stream (hand-built frames)", () => {
     },
   });
   const emptying = (seq: number) => delta("", seq, { replace: true });
-  const final = (seq: number, text?: string) => ({
+  const terminal = (state: "final" | "aborted", seq: number, content?: string, display?: unknown[]) => ({
     event: "chat",
     payload: {
       sessionKey: SK,
       runId: RUN,
       seq,
-      state: "final",
-      ...(text === undefined
+      state,
+      ...(content === undefined
         ? {}
-        : { message: { role: "assistant", content: [{ type: "text", text }], openclawDisplayContent: [] } }),
+        : {
+            message: {
+              role: "assistant",
+              content: [{ type: "text", text: content }],
+              ...(display === undefined ? {} : { openclawDisplayContent: display }),
+            },
+          }),
     },
   });
   /** What the sink would write, in order. */
@@ -469,280 +543,144 @@ describe("normalizer — an emptied stream (hand-built frames)", () => {
         type: e.type,
         text: e.text,
         ...(e.replace === true ? { replace: true } : {}),
+        ...(e.tail === true ? { tail: true } : {}),
+        ...(e.retired === true ? { retired: true, complete: e.complete } : {}),
       }));
 
-  it("recorded, the row first: nothing is written and the text stays the bubble's", () => {
+  it("the emptying is written as it comes, and the terminal's display tail is the bubble's text", () => {
+    const { n, at } = turn();
+    expect(writes(n.feed(delta("The answer.", 5), at()))).toEqual([
+      { type: "message.snapshot", text: "The answer.", tail: true },
+    ]);
+    expect(writes(n.feed(emptying(6), at()))).toEqual([
+      { type: "message.snapshot", text: "", replace: true, tail: true },
+    ]);
+    expect(writes(n.feed(terminal("final", 7, "The answer.", []), at()))).toEqual([
+      { type: "message.final", text: "", tail: true, retired: true, complete: "The answer." },
+    ]);
+  });
+
+  it("a replacement that keeps a text shown first is written whole — never cut by what was shown (codex pass 6/7: `A\\n\\nA`)", () => {
+    const { n, at } = turn();
+    n.feed(delta("A\n\nA", 5), at());
+    expect(writes(n.feed(delta("A\n\nA more", 6, { replace: true }), at()))).toEqual([
+      { type: "message.snapshot", text: "A\n\nA more", replace: true, tail: true },
+    ]);
+    // …and a replacement to a tail that repeats nothing is the tail alone.
+    expect(writes(n.feed(delta("Next item.", 7, { replace: true }), at()))).toEqual([
+      { type: "message.snapshot", text: "Next item.", replace: true, tail: true },
+    ]);
+  });
+
+  it("a rewrite numbered with the seq the text shown was read at is the stream now; an older one is a copy", () => {
     const { n, at } = turn();
     n.feed(delta("The answer.", 5), at());
-    n.noteAssistantRowRecorded([RUN], 7);
-    expect(writes(n.feed(emptying(6), at()))).toEqual([]);
-    expect(n.text).toBe("The answer.");
-    expect(writes(n.feed(final(8, "The answer."), at()))).toEqual([
-      { type: "message.snapshot", text: "The answer." },
-      { type: "message.final", text: "The answer." },
-    ]);
-  });
-
-  it("recorded, the row just after: nothing is written either", () => {
-    const { n, at } = turn();
-    n.feed(delta("The answer.", 5), at());
-    expect(writes(n.feed(emptying(6), at()))).toEqual([]);
-    n.noteAssistantRowRecorded([RUN], 7);
-    expect(n.text).toBe("The answer.");
-    expect(writes(n.feed(final(8, "The answer."), at()))).toEqual([
-      { type: "message.snapshot", text: "The answer." },
-      { type: "message.final", text: "The answer." },
-    ]);
-  });
-
-  it("no row at all: the emptying is not written alone — the complete final replaces the text", () => {
-    const { n, at } = turn();
-    n.feed(delta("The answer.", 5), at());
-    expect(writes(n.feed(emptying(6), at()))).toEqual([]);
-    expect(writes(n.feed(final(8, "The answer."), at()))).toEqual([
-      { type: "message.snapshot", text: "The answer.", replace: true },
-      { type: "message.final", text: "The answer." },
-    ]);
-  });
-
-  // Upstream's retraction, frame for frame (server-chat.agent-events.test.ts): the visible
-  // item, the emptying, a final with NO message.
-  it("a REAL retraction stays one: taken back and never recorded, the bubble ends empty", () => {
-    const { n, at } = turn();
-    n.feed(delta("Provisional answer", 1), at());
-    expect(writes(n.feed(emptying(2), at()))).toEqual([]);
-    expect(n.text).toBe("");
-    expect(writes(n.feed(final(3), at()))).toEqual([
-      { type: "message.snapshot", text: "", replace: true },
-      { type: "message.final", text: "" },
-    ]);
-  });
-
-  it("a real retraction followed by another text: the new text replaces the old in ONE write", () => {
-    const { n, at } = turn();
-    n.feed(delta("A first attempt that is rather long.", 1), at());
-    expect(writes(n.feed(emptying(2), at()))).toEqual([]);
-    expect(writes(n.feed(delta("Retry.", 3, { replace: true }), at()))).toEqual([
-      { type: "message.snapshot", text: "Retry.", replace: true },
-    ]);
-    // …also when the gateway does not mark that text `replace` (the buffer's first delta).
-    const second = turn();
-    second.n.feed(delta("A first attempt that is rather long.", 1), second.at());
-    second.n.feed(emptying(2), second.at());
-    expect(writes(second.n.feed(delta("Retry.", 3), second.at()))).toEqual([
-      { type: "message.snapshot", text: "Retry.", replace: true },
-    ]);
-    expect(second.n.text).toBe("Retry.");
-  });
-
-  it("recorded MID-RUN: the text stays, and the stream's next text is shown after it", () => {
-    const { n, at } = turn();
-    n.feed(delta("Saved.", 1), at());
-    n.noteAssistantRowRecorded([RUN], 2);
-    expect(writes(n.feed(emptying(2), at()))).toEqual([]);
-    // The stream restarts from nothing: `replace: true` with the tail, then appends
-    // (rebuilt as cumulative by the connection, live-text-baseline.ts).
-    expect(writes(n.feed(delta("More", 3, { replace: true }), at()))).toEqual([
-      { type: "message.snapshot", text: "Saved.\n\nMore", replace: true },
-    ]);
-    expect(writes(n.feed(delta("More text.", 4), at()))).toEqual([
-      { type: "message.snapshot", text: "Saved.\n\nMore text." },
-    ]);
-    // The second message is recorded in turn, then the terminal states the whole.
-    n.noteAssistantRowRecorded([RUN], 4);
-    expect(writes(n.feed(emptying(5), at()))).toEqual([]);
-    expect(n.text).toBe("Saved.\n\nMore text.");
-    expect(writes(n.feed(final(6, "Saved.\n\nMore text."), at()))).toEqual([
-      { type: "message.snapshot", text: "Saved.\n\nMore text." },
-      { type: "message.final", text: "Saved.\n\nMore text." },
-    ]);
-  });
-
-  it("the boundary is the gateway's own: padded to a blank line, never more", () => {
-    for (const [recorded, shown] of [
-      ["One.", "One.\n\nTwo."],
-      ["One.\n", "One.\n\nTwo."],
-      ["One.\n\n", "One.\n\nTwo."],
-    ] as const) {
-      const { n, at } = turn();
-      n.feed(delta(recorded, 1), at());
-      n.noteAssistantRowRecorded([RUN], 2);
-      n.feed(emptying(2), at());
-      n.feed(delta("Two.", 3, { replace: true }), at());
-      expect(n.text).toBe(shown);
-    }
-  });
-
-  it("a row the stream outlived says nothing about a later emptying", () => {
-    // A `message`-tool send is recorded as a visible row and withdraws nothing from the
-    // stream (captured: messageToolRows); the run's own text then streams.
-    const { n, at } = turn();
-    n.noteAssistantRowRecorded([RUN], 2);
-    n.feed(delta("The run's own answer.", 3), at());
     expect(writes(n.feed(emptying(4), at()))).toEqual([]);
-    // Not known to be recorded: the text held is emptied, as before.
-    expect(n.text).toBe("");
-    expect(writes(n.feed(final(5), at()))).toEqual([
-      { type: "message.snapshot", text: "", replace: true },
-      { type: "message.final", text: "" },
-    ]);
-  });
-
-  it("the same row read twice is one row", () => {
-    const { n, at } = turn();
-    n.feed(delta("One.", 1), at());
-    n.noteAssistantRowRecorded([RUN], 2);
-    n.feed(emptying(2), at());
-    n.feed(delta("Two.", 3, { replace: true }), at());
-    n.noteAssistantRowRecorded([RUN], 2); // the row again (a duplicate delivery)
-    expect(writes(n.feed(emptying(4), at()))).toEqual([]);
-    // Row 2 recorded "One." only: "Two." was emptied with no row of its own.
-    expect(n.text).toBe("One.");
-  });
-
-  it("a row of another run is not this bubble's", () => {
-    const { n, at } = turn();
-    n.feed(delta("The answer.", 5), at());
-    n.noteAssistantRowRecorded(["some-other-run"], 7);
-    expect(writes(n.feed(emptying(6), at()))).toEqual([]);
-    expect(n.text).toBe("");
-  });
-
-  it("a steer cut settles the bubble: what was recorded before it is not the next segment's", () => {
-    const { n, at } = turn();
-    n.feed(delta("Before the cut.", 1), at());
-    n.noteAssistantRowRecorded([RUN], 2);
-    n.feed(emptying(2), at());
-    n.splitSegment();
-    expect(writes(n.feed(delta("After.", 3, { replace: true }), at()))).toEqual([
-      { type: "message.snapshot", text: "After.", replace: true },
-    ]);
-    // …and an emptying still unwritten at the cut is the settled bubble's, not this one's.
-    const held = turn();
-    held.n.feed(delta("Before the cut.", 1), held.at());
-    held.n.feed(emptying(2), held.at());
-    held.n.splitSegment();
-    expect(writes(held.n.feed(delta("After.", 3), held.at()))).toEqual([
-      { type: "message.snapshot", text: "After." },
-    ]);
-  });
-
-  it("an emptying that is not fresh is still not read (a copy from another socket)", () => {
-    const { n, at } = turn();
-    n.feed(delta("The answer.", 5), at());
-    expect(writes(n.feed(emptying(5), at()))).toEqual([]);
     expect(n.text).toBe("The answer.");
-    expect(writes(n.feed(final(8), at()))).toEqual([{ type: "message.final", text: "The answer." }]);
+    expect(writes(n.feed(emptying(5), at()))).toEqual([
+      { type: "message.snapshot", text: "", replace: true, tail: true },
+    ]);
   });
-});
 
-// --- The reader of the transcript event -------------------------------------------------
+  it("a replacement the socket never received before the terminal is covered by the terminal", () => {
+    const { n, at } = turn();
+    n.feed(delta("The answer.", 5), at());
+    // The emptying (seq 6) was dropped for this socket (`dropIfSlow`).
+    expect(writes(n.feed(terminal("final", 8, "The answer.", []), at()))).toEqual([
+      { type: "message.final", text: "", tail: true, retired: true, complete: "The answer." },
+    ]);
+  });
 
-describe("TranscriptShadow — which rows are handed over as recorded", () => {
-  const KEY = "agent:alice:atrium:chat:u:c1";
+  it("nothing retired: the terminal's content is its tail, and no `retired` rides it", () => {
+    const { n, at } = turn();
+    n.feed(delta("Short.", 5), at());
+    expect(writes(n.feed(terminal("final", 6, "Short. Done."), at()))).toEqual([
+      { type: "message.final", text: "Short. Done.", tail: true },
+    ]);
+  });
 
-  function rig() {
-    let listener: SessionEventListener | null = null;
-    const rows: Array<{ runId?: string; seq: number }> = [];
-    const shadow = new TranscriptShadow({
-      chatId: "c1",
-      sessionKey: KEY,
-      readHistory: async () => ({
-        kind: "delta",
-        // A read brings a row back: never handed over as freshly recorded.
-        messages: [
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "read back" }],
-            __openclaw: { id: "a9", seq: 9, runId: "run-1" },
-          },
-        ],
-        deltaCursor: "c:9",
-        sessionInfo: {},
-      }),
-      apply: async () => {},
-      events: {
-        attach: (_k, l) => {
-          listener = l;
-          return () => {
-            listener = null;
-          };
-        },
-      },
-      onAssistantRow: (row) => rows.push({ runId: row.runId, seq: row.seq }),
-      sleep: async () => {},
-      now: () => 1000,
-      log: () => {},
+  it("a final without a message keeps the stream as last given (the Control UI materializes it)", () => {
+    const { n, at } = turn();
+    n.feed(delta("Partial answer.", 5), at());
+    expect(writes(n.feed(terminal("final", 6), at()))).toEqual([
+      { type: "message.final", text: "Partial answer.", tail: true },
+    ]);
+  });
+
+  it("an aborted terminal states its tail too", () => {
+    const { n, at } = turn();
+    n.feed(delta("Saved.\n\nPartial", 5), at());
+    const out = writes(
+      n.feed(terminal("aborted", 6, "Saved.\n\nPartial", [{ type: "text", text: "Partial" }]), at()),
+    );
+    expect(out).toEqual([
+      { type: "message.final", text: "Partial", tail: true, retired: true, complete: "Saved.\n\nPartial" },
+    ]);
+  });
+
+  it("a cut leaves the settled segment nothing of the stream, and opens the next on it, written whole", () => {
+    const { n, at } = turn();
+    n.feed(delta("Before.", 5), at());
+    expect(n.currentSegmentText).toBe("");
+    expect(writes(n.splitSegment())).toEqual([
+      { type: "message.snapshot", text: "Before.", replace: true, tail: true },
+    ]);
+    // The stream goes on as the gateway gives it: no prefix is cut from it.
+    expect(writes(n.feed(delta("Before. And after.", 6), at()))).toEqual([
+      { type: "message.snapshot", text: "Before. And after.", tail: true },
+    ]);
+    // An empty stream opens the next segment with nothing.
+    n.feed(emptying(7), at());
+    expect(n.splitSegment()).toEqual([]);
+  });
+
+  it("CU-22: a resumed turn's first text replaces what Convex holds, whatever its length", () => {
+    const { n, at } = turn();
+    n.noteResumedTail();
+    expect(writes(n.feed(delta("Tail.", 9), at()))).toEqual([
+      { type: "message.snapshot", text: "Tail.", replace: true, tail: true },
+    ]);
+    expect(writes(n.feed(delta("Tail. More.", 10), at()))).toEqual([
+      { type: "message.snapshot", text: "Tail. More.", tail: true },
+    ]);
+  });
+
+  for (const version of ["2026.9.36", null] as const) {
+    it(`cumulative (${version ?? "unknown version"}): the same frames are written as before 2026.10.33`, () => {
+      const { n, at } = turn(version);
+      expect(writes(n.feed(delta("The answer.", 5), at()))).toEqual([
+        { type: "message.snapshot", text: "The answer." },
+      ]);
+      // 0.105.1: the emptying is held, and written by what replaces the text shown.
+      expect(writes(n.feed(emptying(6), at()))).toEqual([]);
+      expect(writes(n.feed(delta("Next.", 7), at()))).toEqual([
+        { type: "message.snapshot", text: "Next.", replace: true },
+      ]);
+      const end = turn(version);
+      end.n.feed(delta("The answer.", 5), end.at());
+      expect(writes(end.n.feed(terminal("final", 7, "The answer.", []), end.at()))).toEqual([
+        { type: "message.snapshot", text: "The answer." },
+        { type: "message.final", text: "The answer." },
+      ]);
+      const cut = turn(version);
+      cut.n.feed(delta("Before.", 5), cut.at());
+      expect(cut.n.currentSegmentText).toBe("Before.");
+      expect(cut.n.splitSegment()).toEqual([]);
+      expect(writes(cut.n.feed(delta("Before. After.", 6), cut.at()))).toEqual([
+        { type: "message.snapshot", text: "After." },
+      ]);
+      const resumed = turn(version);
+      resumed.n.noteResumedTail();
+      expect(writes(resumed.n.feed(delta("Whole.", 9), resumed.at()))).toEqual([
+        { type: "message.snapshot", text: "Whole." },
+      ]);
     });
-    const flush = async () => {
-      for (let i = 0; i < 20; i++) {
-        await shadow.idle();
-        await new Promise((r) => setTimeout(r, 0));
-      }
-    };
-    return { shadow, rows, flush, send: (message: unknown) => listener!.onSessionMessage({ sessionKey: KEY, sessionId: "s-1", message }) };
   }
-  const row = (seq: number, content: unknown[], extra: Record<string, unknown> = {}) => ({
-    role: "assistant",
-    content,
-    __openclaw: { id: `a${seq}`, seq, runId: "run-1" },
-    ...extra,
-  });
-
-  it("a visible assistant row of a run is handed over; no other row is", async () => {
-    const r = rig();
-    r.shadow.configure({});
-    await r.flush();
-    r.send(row(2, [{ type: "toolCall", id: "t1", name: "exec", arguments: {} }]));
-    r.send(row(3, [{ type: "text", text: "NO_REPLY" }]));
-    r.send({ role: "user", content: "hello", __openclaw: { id: "u4", seq: 4, idempotencyKey: "s:user" } });
-    r.send({ role: "assistant", content: [{ type: "text", text: "no run" }], __openclaw: { id: "a5", seq: 5 } });
-    r.send(row(6, [{ type: "thinking", thinking: "…" }]));
-    r.send(row(7, [{ type: "text", text: "The answer." }]));
-    await r.flush();
-    expect(r.rows).toEqual([{ runId: "run-1", seq: 7 }]);
-  });
-
-  // A row the GATEWAY wrote on behalf of the run — never the model's streamed message
-  // (src/shared/transcript-only-openclaw-assistant.ts at v2026.10.33; the stream itself
-  // skips them, embedded-agent-subscribe.handlers.messages.stream.ts:36-45). Shapes: the
-  // delivery mirror captured on the bench run 2026-11-24T22-39-08-086Z
-  // (settle-message-tool-codemode), the injected row of chat-transcript-inject.ts, and
-  // a mirror whose provider/model were stripped (the marker alone, upstream #99470).
-  it("a row the gateway wrote on behalf of the run records nothing of its stream", async () => {
-    const r = rig();
-    r.shadow.configure({});
-    await r.flush();
-    const artifact = { api: "openclaw-transcript", provider: "openclaw" };
-    r.send(
-      row(2, [{ type: "text", text: "Sent by the message tool." }], {
-        ...artifact,
-        model: "delivery-mirror",
-        openclawDeliveryMirror: { kind: "message-tool-source-reply", final: false },
-        idempotencyKey: "run-1:mirror:1",
-      }),
-    );
-    r.send(row(3, [{ type: "text", text: "Stopped." }], { ...artifact, model: "gateway-injected" }));
-    r.send(
-      row(4, [{ type: "text", text: "Delivered." }], {
-        openclawDeliveryMirror: { kind: "channel-final" },
-      }),
-    );
-    // The model's own message, whatever its provider says of itself.
-    r.send(row(5, [{ type: "text", text: "The answer." }], { api: "openai-responses", provider: "openai", model: "gpt-x" }));
-    // Not the marker's shape: an ordinary row.
-    r.send(row(6, [{ type: "text", text: "More." }], { openclawDeliveryMirror: { kind: "something-else" } }));
-    await r.flush();
-    expect(r.rows).toEqual([
-      { runId: "run-1", seq: 5 },
-      { runId: "run-1", seq: 6 },
-    ]);
-  });
 });
 
-// --- The run manager's hand-over ---------------------------------------------------------
+// --- The steer cut, through the reconciler and the run manager --------------------------
 
-describe("RunManager.onAssistantRow — in the frames' order", () => {
+describe("the steer cut waits for the rows received before the steer's row", () => {
   const SK = "agent:main:atrium:chat:u-1:c-1";
   const RUN = "webchat-run-1";
   const chat = (payload: Record<string, unknown>) => ({
@@ -750,73 +688,531 @@ describe("RunManager.onAssistantRow — in the frames' order", () => {
     event: "chat",
     payload: { sessionKey: SK, runId: RUN, ...payload },
   });
-  const text = (t: string) => ({ role: "assistant", content: [{ type: "text", text: t }] });
+  const said = (t: string) => ({ role: "assistant", content: [{ type: "text", text: t }] });
+  const assistantRow = (seq: number, text: string) => ({
+    sessionKey: SK,
+    sessionId: "s-1",
+    runId: RUN,
+    hasActiveRun: true,
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text }],
+      __openclaw: { id: `a${seq}`, seq, runId: RUN },
+    },
+  });
+  /** The steer's user row, as 2026.10.33 broadcasts it: twice under one seq, the second
+   *  copy ~16 ms later naming the run it was steered into (lot-0 bench, S2 3/3). */
+  const steerRow = (named: boolean) => ({
+    sessionKey: SK,
+    sessionId: "s-1",
+    message: {
+      role: "user",
+      content: "And then?",
+      __openclaw: { id: "u3", seq: 3, idempotencyKey: "send-2", ...(named ? { steerTargetRunId: RUN } : {}) },
+    },
+  });
+  const flush = async () => {
+    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+  };
 
-  it("a row noted between two frames is read between them", async () => {
-    const writer = new LiveBubbles();
+  async function rig(version: string) {
+    const log: string[] = [];
+    const writer = new CuttingWire(log);
     const manager = new RunManager("chat-1", SK, writer);
+    manager.setGatewayVersionSource(() => version);
     await manager.beginTurn(1000, RUN);
-    // Not awaited one by one: the three are queued together, as frames and a row that
-    // arrive while a write is still in flight.
-    const queued = [
-      manager.feed(chat({ seq: 1, state: "delta", deltaText: "The answer.", message: text("The answer.") }), 1000.01),
-      manager.onAssistantRow({ runId: RUN, seq: 12 }),
-      manager.feed(chat({ seq: 2, state: "delta", deltaText: "", replace: true, message: text("") }), 1000.02),
-    ];
-    await Promise.all(queued);
-    expect(writer.blanked()).toEqual([]);
-    expect([...writer.text.values()]).toEqual(["The answer."]);
-    await manager.feed(chat({ seq: 3, state: "final", message: text("The answer.") }), 1000.05);
-    await manager.completionsIdle();
-    expect(writer.refused).toEqual([]);
-    // Read out of order, the row would precede the text it records and say nothing about
-    // the emptying: the final would then carry the emptying's declaration.
-    expect(writer.states.filter((s) => s.declared)).toEqual([]);
-    expect([...writer.finals.values()]).toEqual([{ status: "complete", text: "The answer." }]);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const shadow = shadowFor(
+      SK,
+      manager,
+      async (report) => {
+        await gate;
+        if (report.rows.length > 0) log.push(`rows:${report.rows.map((r) => r.entryId).join(",")}`);
+      },
+      RUN,
+    );
+    manager.noteHeldInput("send-2", null, "user-2");
+    return { log, writer, manager, shadow, release };
+  }
+
+  it("written only once those rows are applied, on the copy that names its target, once; then the stream opens the next segment", async () => {
+    const { log, writer, manager, shadow, release } = await rig(GATEWAY);
+    await manager.feed(chat({ seq: 1, state: "delta", deltaText: "Before.", message: said("Before.") }), 1000.01);
+    // The row before the steer (seq 2) is posted live; Convex has not answered yet.
+    shadow.message(assistantRow(2, "Before."));
+    await manager.feed(chat({ seq: 2, state: "delta", deltaText: "", replace: true, message: said("") }), 1000.02);
+    shadow.message(steerRow(false));
+    await flush();
+    expect(log.filter((l) => l.startsWith("split"))).toEqual([]);
+    shadow.message(steerRow(true));
+    await flush();
+    // Still waiting for the row before it: the cut, and the run's next frame behind it.
+    const next = manager.feed(
+      chat({ seq: 4, state: "delta", deltaText: "BS", replace: true, message: said("BS") }),
+      1000.04,
+    );
+    await flush();
+    expect(log.filter((l) => l.startsWith("split") || l.startsWith("snapshot:msg2"))).toEqual([]);
+    release();
+    await Promise.all(shadow.cuts);
+    await next;
+    await shadow.shadow.idle();
+    const rowsAt = log.findIndex((l) => l.startsWith("rows:") && l.includes("a2"));
+    const splitAt = log.findIndex((l) => l.startsWith("split"));
+    expect(rowsAt).toBeGreaterThanOrEqual(0);
+    expect(splitAt).toBeGreaterThan(rowsAt);
+    expect(writer.writes.filter((w) => w.call === "splitSegment")).toEqual([
+      { call: "splitSegment", messageId: "msg1", afterMessageId: "user-2", text: "", opts: { tail: true } },
+    ]);
+    // The run's next text lands in the new segment, written whole.
+    expect(writer.of("msg2")).toEqual([
+      {
+        call: "setSnapshot",
+        messageId: "msg2",
+        text: "BS",
+        replace: true,
+        source: "chat_delta_replace",
+        opts: { tail: true },
+      },
+    ]);
+    // A read that brings the steer's row back cuts nothing more.
+    await manager.onUserRow({ sendId: "send-2", steerTargetRunId: RUN });
+    expect(writer.writes.filter((w) => w.call === "splitSegment")).toHaveLength(1);
   });
 
-  // The whole chain, as session.ts wires it: a delivery mirror of the SAME run is recorded
-  // while a text is on screen, then the gateway takes that text back for good (upstream's
-  // retraction: the emptying, then a final with no message). The mirror's text is its
-  // own — it says nothing about the text the stream showed.
-  it("a delivery mirror of the run does not keep a text the gateway then retracts", async () => {
-    const writer = new LiveBubbles();
-    const manager = new RunManager("chat-1", SK, writer);
-    const shadow = shadowFor(SK, manager);
-    await manager.beginTurn(1000, RUN);
+  it("the stream still showing at the cut opens the new segment, after the cut", async () => {
+    const { log, writer, manager, shadow, release } = await rig(GATEWAY);
     await manager.feed(
-      chat({ seq: 1, state: "delta", deltaText: "Provisional answer", message: text("Provisional answer") }),
+      chat({ seq: 1, state: "delta", deltaText: "Not yet recorded.", message: said("Not yet recorded.") }),
       1000.01,
     );
-    await shadow.message({
-      sessionKey: SK,
-      sessionId: "s-1",
-      messageId: "m-7",
-      messageSeq: 7,
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Sent by the message tool." }],
-        api: "openclaw-transcript",
-        provider: "openclaw",
-        model: "delivery-mirror",
-        stopReason: "stop",
-        openclawDeliveryMirror: { kind: "message-tool-source-reply", final: false },
-        idempotencyKey: `${RUN}:mirror:1`,
-        __openclaw: { runId: RUN, id: "m-7", seq: 7, idempotencyKey: `${RUN}:mirror:1` },
+    shadow.message(steerRow(true));
+    release();
+    await Promise.all(shadow.cuts);
+    expect(log.slice(-2)).toEqual(['split:msg1:""', "snapshot:msg2:Not yet recorded."]);
+    expect(writer.of("msg2")).toEqual([
+      {
+        call: "setSnapshot",
+        messageId: "msg2",
+        text: "Not yet recorded.",
+        replace: true,
+        source: "chat_delta_replace",
+        opts: { tail: true },
       },
-    });
-    await manager.feed(chat({ seq: 2, state: "delta", deltaText: "", replace: true, message: text("") }), 1000.02);
-    await manager.feed(chat({ seq: 3, state: "final" }), 1000.05);
-    await manager.completionsIdle();
-    shadow.close();
-    expect([...writer.finals.values()].map((f) => f.text)).toEqual([""]);
-    expect([...writer.text.values()]).toEqual([""]);
-    expect(shadow.rows).toEqual([]);
+    ]);
   });
 
-  it("a row with no run is nobody's", async () => {
-    const manager = new RunManager("chat-1", SK, new LiveBubbles());
+  it("cumulative (2026.9.36): the cut carries the segment's text and waits for nothing, as before", async () => {
+    const { log, writer, manager, shadow } = await rig("2026.9.36");
+    await manager.feed(chat({ seq: 1, state: "delta", deltaText: "Before.", message: said("Before.") }), 1000.01);
+    shadow.message(assistantRow(2, "Before."));
+    shadow.message(steerRow(true));
+    await Promise.all(shadow.cuts);
+    // The row's post is still held by Convex: the cut did not wait for it.
+    expect(log.filter((l) => l.startsWith("rows:"))).toEqual([]);
+    expect(writer.writes.filter((w) => w.call === "splitSegment")).toEqual([
+      { call: "splitSegment", messageId: "msg1", afterMessageId: "user-2", text: "Before." },
+    ]);
+  });
+});
+
+// --- A restart, and a re-read of the in-flight text ----------------------------------
+
+describe("the tail read back after a restart or a lost frame is written as a replacement", () => {
+  const SK = "agent:main:atrium:chat:u-1:c-1";
+  const RUN = "webchat-run-1";
+  const chat = (payload: Record<string, unknown>) => ({
+    type: "event",
+    event: "chat",
+    payload: { sessionKey: SK, runId: RUN, ...payload },
+  });
+  const said = (t: string) => ({ role: "assistant", content: [{ type: "text", text: t }] });
+
+  for (const version of [GATEWAY, "2026.9.36"] as const) {
+    it(`CU-22 on ${version}: the resumed bubble's first text ${version === GATEWAY ? "replaces it" : "is written as before"}`, async () => {
+      const writer = new Wire();
+      const manager = new RunManager("chat-1", SK, writer);
+      manager.setGatewayVersionSource(() => version);
+      await manager.resumeTurn(1000, "bubble-1", RUN);
+      // The new socket's first frame of the run: a snapshot carrying its stream.
+      await manager.feed(chat({ seq: 40, state: "delta", deltaText: "Tail.", message: said("Tail.") }), 1000.01);
+      expect(writer.writes).toEqual([
+        version === GATEWAY
+          ? {
+              call: "setSnapshot",
+              messageId: "bubble-1",
+              text: "Tail.",
+              replace: true,
+              source: "chat_delta",
+              opts: { tail: true },
+            }
+          : { call: "setSnapshot", messageId: "bubble-1", text: "Tail.", replace: false, source: "chat_delta" },
+      ]);
+    });
+  }
+
+  /** A connection whose receive path runs for real (live-text-baseline.test.ts). */
+  function receivingConnection(version: string, inFlightText: string) {
+    const conn = Object.create(OpenClawConnection.prototype) as OpenClawConnection;
+    const pushed: GatewayFrame[] = [];
+    Object.assign(conn, {
+      runsCarriedElsewhere: new Set<string>(),
+      liveText: new LiveTextBaselines(),
+      liveTextRereads: new Map(),
+      seq: { observe: () => null },
+      configChangedListeners: new Set(),
+      sessionSharingListeners: new Set(),
+      rosterEpoch: 0,
+      gatewayVersion: version,
+      push: (f: GatewayFrame) => pushed.push(f),
+      request: async () => ({ payload: { inFlightRun: { runId: RUN, text: inFlightText } } }),
+    });
+    const onMessage = (conn as unknown as { onMessage: (raw: Buffer) => void }).onMessage.bind(conn);
+    return { pushed, receive: (frame: unknown) => onMessage(Buffer.from(JSON.stringify(frame))) };
+  }
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+
+  it("a delta relayed from `inFlightRun` on 2026.10.33 is a replacement, the empty tail included", async () => {
+    for (const text of ["Tail.", ""]) {
+      const c = receivingConnection(GATEWAY, text);
+      // A compact delta with no baseline: the run's text is read back.
+      c.receive(chat({ seq: 5, state: "delta", deltaText: " more" }));
+      await settle();
+      expect(c.pushed).toHaveLength(2);
+      expect(c.pushed[1]).toMatchObject({ payload: { state: "delta", replace: true, message: said(text) } });
+      // …and the normalizer writes it whole, shorter than the text shown or not, though
+      // it carries no seq.
+      const n = new Normalizer(SK, null);
+      n.setGatewayVersionSource(() => GATEWAY);
+      n.beginTurn(1000);
+      n.noteRunStarted(RUN, 1000);
+      n.feed(
+        chat({ seq: 4, state: "delta", deltaText: "Longer text shown.", message: said("Longer text shown.") }),
+        1000,
+      );
+      const snap = n.feed(c.pushed[1]!, 1000.01).filter((e) => e.type === "message.snapshot");
+      expect(snap).toMatchObject([{ text, replace: true, tail: true }]);
+    }
+  });
+
+  it("before 2026.10.33 the relayed delta is what it was: no `replace`, and an empty text not relayed", async () => {
+    const c = receivingConnection("2026.9.36", "Tail.");
+    c.receive(chat({ seq: 5, state: "delta", deltaText: " more" }));
+    await settle();
+    expect(c.pushed).toHaveLength(2);
+    expect((c.pushed[1] as { payload: Record<string, unknown> }).payload.replace).toBeUndefined();
+    const empty = receivingConnection("2026.9.36", "");
+    empty.receive(chat({ seq: 5, state: "delta", deltaText: " more" }));
+    await settle();
+    expect(empty.pushed).toHaveLength(1);
+  });
+});
+
+// --- The writer's wire (the contract with Convex) ----------------------------------------
+
+describe("HttpConvexWriter — the queue-mode fields ride a queue-mode write only", () => {
+  function wire() {
+    const sent: Array<Record<string, unknown>> = [];
+    const fetchImpl = (async (_url: unknown, init: { body: string }) => {
+      const op = JSON.parse(init.body) as Record<string, unknown>;
+      sent.push(op);
+      const answer = op.op === "splitSegment" ? { messageId: "m2" } : { ok: true, applied: true };
+      return { ok: true, json: async () => answer } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const w = new HttpConvexWriter({
+      convexHttpActionsUrl: "http://test.invalid",
+      ingestSecret: "s",
+      deltaFlushMs: 1,
+      fetchImpl,
+    });
+    const ops = () =>
+      sent.map(({ op, text, replace, tail, retired, complete }) => ({ op, text, replace, tail, retired, complete }));
+    return { w, ops };
+  }
+  const queue = { tail: true } as const;
+
+  it("queue mode: a replacement is written whole, an extension as its suffix, both marked", async () => {
+    const { w, ops } = wire();
+    await w.setSnapshot("m1", "Hello", false, "chat_delta", queue);
+    await w.setSnapshot("m1", "Hello world", true, "chat_delta_replace", queue);
+    await w.setSnapshot("m1", "Hello world!", false, "chat_delta", queue);
+    await w.appendDelta("m1", " Bye.", queue);
+    await w.finalize("m1", "complete", "", null, null, { tail: true, retired: true, complete: "Hello world! Bye." });
+    expect(ops()).toEqual([
+      { op: "appendDelta", text: "Hello", tail: true },
+      { op: "setSnapshot", text: "Hello world", replace: true, tail: true },
+      { op: "appendDelta", text: "!", tail: true },
+      { op: "appendDelta", text: " Bye.", tail: true },
+      { op: "finalize", text: "", tail: true, retired: true, complete: "Hello world! Bye." },
+    ]);
+  });
+
+  it("queue mode: the cut says so, and the next segment's first text is written whole", async () => {
+    const { w, ops } = wire();
+    await w.setSnapshot("m1", "Before.", false, "chat_delta", queue);
+    expect(await w.splitSegment("m1", "user-2", "", queue)).toBe("m2");
+    await w.setSnapshot("m2", "After.", false, "chat_delta", queue);
+    expect(ops().slice(1)).toEqual([
+      { op: "splitSegment", text: "", tail: true },
+      { op: "setSnapshot", text: "After.", tail: true },
+    ]);
+  });
+
+  it("cumulative: the very same calls without the option carry none of the fields", async () => {
+    const { w, ops } = wire();
+    await w.setSnapshot("m1", "Hello", false, "chat_delta");
+    await w.setSnapshot("m1", "Hello world", true, "chat_delta_replace");
+    await w.appendDelta("m1", " Bye.");
+    expect(await w.splitSegment("m1", "user-2", "Hello world Bye.")).toBe("m2");
+    await w.finalize("m2", "complete", "After.", null, null, { finalizeCause: "gateway_final" });
+    expect(ops().length).toBe(5);
+    for (const op of ops()) {
+      expect(op.tail, String(op.op)).toBeUndefined();
+      expect(op.retired, String(op.op)).toBeUndefined();
+      expect(op.complete, String(op.op)).toBeUndefined();
+    }
+    // …and an extending replacement is still sent as its suffix, as before.
+    expect(ops()[1]).toEqual({ op: "appendDelta", text: " world" });
+  });
+});
+
+// --- Cumulative mode is 0.105.1's, frame for frame -------------------------------------
+
+describe("cumulative mode (before 2026.10.33, or unknown) reads every frame as 0.105.1 did", () => {
+  // Generated once by the 0.105.1 normalizer (075c4b23) on the same steps: the golden
+  // corpora of those versions hold no empty rewrite, so they cannot prove this alone.
+  const FIXTURE = JSON.parse(
+    readFileSync(resolve(__dirname, "./fixtures/cumulative-0.105.1-events.json"), "utf-8"),
+  ) as {
+    sequences: Record<
+      string,
+      {
+        steps: Array<{ feed?: unknown; split?: true; endTurn?: string; tick?: number }>;
+        results: Array<{ events: Array<Record<string, unknown>>; text: string; segment?: string }>;
+      }
+    >;
+  };
+  const SK = "agent:main:atrium:chat:u-1:c-1";
+  const RUN = "webchat-run-1";
+
+  it("non-vacuity: the sequences withdraw a text shown, and 0.105.1 held it", () => {
+    const names = Object.keys(FIXTURE.sequences);
+    expect(names.length).toBeGreaterThan(15);
+    const held = names.filter((name) =>
+      FIXTURE.sequences[name]!.results.some((r, i, all) => i > 0 && r.text === "" && all[i - 1]!.text !== "" && r.events.length === 0),
+    );
+    expect(held.length).toBeGreaterThan(10);
+  });
+
+  for (const version of ["2026.9.36", null] as const) {
+    for (const [name, { steps, results }] of Object.entries(FIXTURE.sequences)) {
+      it(`${version ?? "unknown version"}: ${name}`, () => {
+        const n = new Normalizer(SK, null);
+        n.setGatewayVersionSource(() => version);
+        let now = 1000;
+        n.beginTurn(now);
+        n.noteRunStarted(RUN, now);
+        const seen = steps.map((step) => {
+          now += 0.01;
+          let events: BridgeEvent[] = [];
+          let segment: string | undefined;
+          if (step.feed !== undefined) events = n.feed(step.feed as never, now);
+          else if (step.split === true) {
+            segment = n.currentSegmentText;
+            expect(n.splitSegment()).toEqual([]);
+          } else if (step.endTurn !== undefined) events = n.endTurn(now, step.endTurn);
+          else {
+            now += step.tick!;
+            events = n.tick(now);
+          }
+          return {
+            events: JSON.parse(JSON.stringify(events.filter((e) => e.type !== "openclaw.frame"))) as unknown,
+            text: n.text,
+            ...(segment === undefined ? {} : { segment }),
+          };
+        });
+        expect(seen).toEqual(results);
+      });
+    }
+  }
+});
+
+// --- A terminal read again after the turn settled -------------------------------------
+
+describe("queue mode: a terminal read after the turn settled is compared in the stream's terms", () => {
+  const SK = "agent:main:atrium:chat:u-1:c-1";
+  const RUN = "webchat-run-1";
+  const said = (t: string, display?: string) => ({
+    role: "assistant",
+    content: [{ type: "text", text: t }],
+    ...(display === undefined ? {} : { openclawDisplayContent: display === "" ? [] : [{ type: "text", text: display }] }),
+  });
+  const chat = (payload: Record<string, unknown>) => ({
+    type: "event",
+    event: "chat",
+    payload: { sessionKey: SK, runId: RUN, ...payload },
+  });
+
+  class LateWire extends Wire {
+    readonly late: string[] = [];
+    async appendLateFinal(args: { text: string; messageId: string | null }): Promise<string | null> {
+      this.late.push(args.text);
+      return args.messageId ?? "late-bubble";
+    }
+  }
+
+  async function settledOn(version: string) {
+    const writer = new LateWire();
+    const manager = new RunManager("chat-1", SK, writer);
+    manager.setGatewayVersionSource(() => version);
     await manager.beginTurn(1000, RUN);
-    await expect(manager.onAssistantRow({ seq: 3 })).resolves.toBeUndefined();
+    await manager.feed(chat({ seq: 1, state: "delta", deltaText: "A", message: said("A") }), 1000.01);
+    const final = chat({ seq: 2, state: "final", message: said("A", "") });
+    await manager.feed(final, 1000.02);
+    await manager.completionsIdle();
+    return { writer, manager, final };
+  }
+
+  it("the terminal repeated: nothing is added — the run's text is in its rows, not in the tail", async () => {
+    const { writer, manager, final } = await settledOn(GATEWAY);
+    expect(writer.writes.at(-1)).toMatchObject({ call: "finalize", text: "", opts: { retired: true, complete: "A" } });
+    await manager.feed(JSON.parse(JSON.stringify(final)), 1000.5);
+    await manager.completionsIdle();
+    expect(writer.late).toEqual([]);
+  });
+
+  it("a distinct late terminal adds its own tail only, never the recorded text again", async () => {
+    const { writer, manager } = await settledOn(GATEWAY);
+    await manager.feed(chat({ seq: 9, state: "final", message: said("A\n\nB", "B") }), 1000.5);
+    await manager.completionsIdle();
+    expect(writer.late).toEqual(["B"]);
+  });
+
+  it("cumulative (2026.9.36): the same repeat adds nothing either, as before", async () => {
+    const { writer, manager, final } = await settledOn("2026.9.36");
+    await manager.feed(JSON.parse(JSON.stringify(final)), 1000.5);
+    await manager.completionsIdle();
+    expect(writer.late).toEqual([]);
+  });
+});
+
+// --- A queue-mode bubble says so as it opens ------------------------------------------
+
+describe("queue mode: a bubble the sink opens enters queue mode before anything else is written", () => {
+  const SK = "agent:main:atrium:chat:u-1:c-1";
+  const RUN = "webchat-run-1";
+  for (const version of [GATEWAY, "2026.9.36", null] as const) {
+    it(`${version ?? "unknown version"}: ${version === GATEWAY ? "an empty tail write opens it" : "nothing is written at the opening"}`, async () => {
+      const writer = new Wire();
+      const manager = new RunManager("chat-1", SK, writer);
+      manager.setGatewayVersionSource(() => version);
+      await manager.beginTurn(1000, RUN);
+      // The first visible frame opens the bubble.
+      await manager.feed(
+        {
+          type: "event",
+          event: "chat",
+          payload: { sessionKey: SK, runId: RUN, seq: 1, state: "delta", deltaText: "Hi", message: { role: "assistant", content: [{ type: "text", text: "Hi" }] } },
+        },
+        1000.01,
+      );
+      const opening = { call: "setSnapshot", messageId: "msg1", text: "", replace: false, source: undefined, opts: { tail: true } };
+      const first = version === GATEWAY
+        ? { call: "setSnapshot", messageId: "msg1", text: "Hi", replace: false, source: "chat_delta", opts: { tail: true } }
+        : { call: "setSnapshot", messageId: "msg1", text: "Hi", replace: false, source: "chat_delta" };
+      expect(writer.writes).toEqual(version === GATEWAY ? [opening, first] : [first]);
+    });
+  }
+
+  it("on the wire: a full, undeclared, empty snapshot marked `tail` (never a suffix)", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const fetchImpl = (async (_url: unknown, init: { body: string }) => {
+      sent.push(JSON.parse(init.body) as Record<string, unknown>);
+      return { ok: true, json: async () => ({ ok: true, applied: true }) } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const w = new HttpConvexWriter({ convexHttpActionsUrl: "http://test.invalid", ingestSecret: "s", deltaFlushMs: 1, fetchImpl });
+    await w.setSnapshot("m1", "", false, undefined, { tail: true });
+    expect(sent.map(({ op, text, replace, tail }) => ({ op, text, replace, tail }))).toEqual([
+      { op: "setSnapshot", text: "", replace: undefined, tail: true },
+    ]);
+  });
+});
+
+// --- A resumed turn that ends before it learned its bubble's text ------------------------
+
+describe("CU-22: a terminal that states no tail, right after a resume, keeps what the bubble holds", () => {
+  const SK = "agent:main:atrium:chat:u-1:c-1";
+  const RUN = "webchat-run-1";
+  const chat = (payload: Record<string, unknown>) => ({
+    type: "event",
+    event: "chat",
+    payload: { sessionKey: SK, runId: RUN, ...payload },
+  });
+  const said = (t: string) => ({ role: "assistant", content: [{ type: "text", text: t }] });
+  const terminals: Record<string, Record<string, unknown>> = {
+    "a final without message": { seq: 40, state: "final" },
+    "an aborted terminal without message": { seq: 40, state: "aborted" },
+    "an error without message": { seq: 40, state: "error", errorMessage: "boom" },
+    "an error whose message restates it": { seq: 40, state: "error", errorMessage: "boom", message: said("Error: boom") },
+  };
+
+  async function resumed(version: string) {
+    const writer = new Wire();
+    const manager = new RunManager("chat-1", SK, writer);
+    manager.setGatewayVersionSource(() => version);
+    await manager.resumeTurn(1000, "bubble-1", RUN);
+    return { writer, manager };
+  }
+  const end = (writer: Wire) => writer.writes.filter((w) => w.call === "finalize");
+
+  for (const [name, payload] of Object.entries(terminals)) {
+    it(`2026.10.33, ${name}: the finalize says to keep the text`, async () => {
+      const { writer, manager } = await resumed(GATEWAY);
+      await manager.feed(chat(payload), 1000.01);
+      const [final] = end(writer);
+      expect(final).toMatchObject({ messageId: "bubble-1", text: "", opts: { tail: true, keepText: true } });
+      expect(writer.writes.filter((w) => w.call !== "finalize")).toEqual([]);
+    });
+  }
+
+  it("2026.10.33: once the stream or the terminal stated the tail, the finalize carries it", async () => {
+    const a = await resumed(GATEWAY);
+    await a.manager.feed(chat({ seq: 40, state: "delta", deltaText: "Tail.", message: said("Tail.") }), 1000.01);
+    await a.manager.feed(chat({ seq: 41, state: "final" }), 1000.02);
+    expect(end(a.writer)[0]).toMatchObject({ text: "Tail.", opts: { tail: true } });
+    expect(end(a.writer)[0]!.opts).not.toHaveProperty("keepText");
+    const b = await resumed(GATEWAY);
+    await b.manager.feed(chat({ seq: 40, state: "final", message: { ...said("A"), openclawDisplayContent: [] } }), 1000.01);
+    expect(end(b.writer)[0]).toEqual({
+      call: "finalize",
+      messageId: "bubble-1",
+      status: "complete",
+      text: "",
+      opts: { tail: true, retired: true, complete: "A" },
+    });
+  });
+
+  it("2026.9.36: unchanged — the cumulative finalize carries the text held, and no option", async () => {
+    const { writer, manager } = await resumed("2026.9.36");
+    await manager.feed(chat({ seq: 40, state: "final" }), 1000.01);
+    expect(end(writer)).toEqual([{ call: "finalize", messageId: "bubble-1", status: "complete", text: "" }]);
+  });
+
+  it("on the wire: a finalize that keeps the text is sent without `text`; any other with it", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const fetchImpl = (async (_url: unknown, init: { body: string }) => {
+      sent.push(JSON.parse(init.body) as Record<string, unknown>);
+      return { ok: true, json: async () => ({ ok: true }) } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const w = new HttpConvexWriter({ convexHttpActionsUrl: "http://test.invalid", ingestSecret: "s", deltaFlushMs: 1, fetchImpl });
+    await w.finalize("m1", "complete", "", null, null, { tail: true, keepText: true });
+    await w.finalize("m2", "complete", "", null, null, { tail: true });
+    await w.finalize("m3", "complete", "", null, null, { keepText: true } as never);
+    expect(sent.map((op) => ["text" in op, op.tail, "keepText" in op])).toEqual([
+      [false, true, false],
+      [true, true, false],
+      [true, undefined, false],
+    ]);
   });
 });

@@ -15,6 +15,8 @@ import { requireActive, requireOwnedChat } from "./lib/access";
 import { compareOrder, effectiveOrder } from "./lib/messageOrder";
 import { isTrashed } from "./lib/trash";
 import { layoutWithoutReasoning } from "./lib/reasoningDisplay";
+import { newRowsReadBudget, wholeQueueLayout, wholeQueueText } from "./lib/liveTail";
+import { ArchiveRejected, assertRowAcceptable, MAX_LAYOUT_FIELDS } from "./lib/importArchive";
 import {
   pickReconciledIdentity,
   readDeploymentOrigin,
@@ -23,6 +25,7 @@ import {
   ARCHIVE_FORMAT_VERSION,
   CHAT_FIELDS_DROPPED,
   CHAT_SECTIONS,
+  STORAGE_POINTER_KEYS,
   IMPORT_TRANSFORMS,
   EXPORT_PAGE_SIZE,
   FOLDER_PAGE_SIZE,
@@ -267,6 +270,17 @@ export const exportChat = query({
 });
 
 /** One bounded page of one section of one conversation. */
+/** Whether the import (archiveImport.ts) takes a row layout back: the same check it runs. */
+function importTakesLayout(rowLayout: unknown): boolean {
+  try {
+    assertRowAcceptable({ rowLayout }, STORAGE_POINTER_KEYS, [], MAX_LAYOUT_FIELDS);
+    return true;
+  } catch (e) {
+    if (e instanceof ArchiveRejected) return false;
+    throw e;
+  }
+}
+
 export const exportChatSection = query({
   args: {
     chatId: v.id("chats"),
@@ -285,6 +299,25 @@ export const exportChatSection = query({
         .query("messages")
         .withIndex("by_chat", (q) => q.eq("chatId", chatId))
         .paginate(page);
+      // A settled queue bubble's stored text may be a cut copy, and the fields that carry the
+      // rest are not archived (lib/liveTail.ts `wholeQueueText`, codex 0.106.0 pass 13).
+      const rowsBudget = newRowsReadBudget();
+      const wholeText = new Map<string, string>();
+      // …and one no projection laid out yet, AS SHOWN: its text and a layout over it — a reply
+      // of an image alone has no text (codex 0.106.0 pass 37).
+      const wholeLayout = new Map<string, NonNullable<Doc<"messages">["rowLayout"]>>();
+      for (const row of result.page) {
+        const laid = await wholeQueueLayout(ctx, row, rowsBudget);
+        // …only a layout this deployment's import takes back (its field bound — codex 0.106.0
+        // pass 39); past it, the whole text.
+        if (laid !== null && importTakesLayout(laid.layout)) {
+          wholeText.set(String(row._id), laid.text);
+          wholeLayout.set(String(row._id), laid.layout);
+          continue;
+        }
+        const whole = await wholeQueueText(ctx, row, rowsBudget);
+        if (whole !== row.text) wholeText.set(String(row._id), whole);
+      }
       return {
         // LOGICAL order, not creation order. `_creationTime` misplaces a mid-turn
         // queued follow-up, and the import re-bases on the order it receives — so
@@ -298,8 +331,12 @@ export const exportChatSection = query({
         rows: [...result.page].sort(compareOrder).map(
           (row): Record<string, unknown> => ({
             ...stripRowForExport(row, { drop: MESSAGE_FIELDS_DROPPED }),
+            ...(wholeText.has(String(row._id)) ? { text: wholeText.get(String(row._id))! } : {}),
             // The reasoning stays out of the archive (0.103.0), its marks too.
             ...(row.rowLayout !== undefined ? { rowLayout: layoutWithoutReasoning(row.rowLayout) } : {}),
+            ...(row.rowLayout === undefined && wholeLayout.has(String(row._id))
+              ? { rowLayout: layoutWithoutReasoning(wholeLayout.get(String(row._id))!) }
+              : {}),
             archiveOrder: effectiveOrder(row),
           }),
         ),

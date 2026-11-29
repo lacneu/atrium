@@ -10,6 +10,7 @@
 
 import { agentIdOfSessionKey, showsReasoning } from "./lib/reasoningDisplay";
 import { liveBubbleFor } from "./lib/projectedRuns";
+import { pairQueueRuns, pairStoredRows } from "./lib/liveTail";
 import { deriveRowWidgetsOnLiveBubble } from "./lib/rowParts";
 import { v, type ObjectType } from "convex/values";
 import { internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
@@ -90,7 +91,7 @@ import { drainNextQueued, SESSION_ACTIVE_FRESH_MS } from "./lib/outboxQueue";
 import { scheduleRegroup } from "./displayGroups";
 import { isRecoveryEntry, resolveRecovery, tellRecoveredBubble } from "./lib/restartRecovery";
 import { displayReport } from "./messages";
-import { utf8Bytes } from "./lib/bubbleProjection";
+import { isExplicitTerminal, utf8Bytes } from "./lib/bubbleProjection";
 import {
   boundRowContent,
   rowBlockValidator,
@@ -396,7 +397,10 @@ async function writeRowTexts(
         updatedAt: now,
       });
     }
-    await ctx.db.patch(w.row._id, { textSig: sig });
+    await ctx.db.patch(w.row._id, {
+      textSig: sig,
+      textStored: content.text !== undefined && content.text.trim() !== "" ? true : undefined,
+    });
     w.row.textSig = sig;
     stored.push({ ...w, ...(content.blocks !== undefined ? { blocks: content.blocks } : {}) });
   }
@@ -880,6 +884,22 @@ async function upsertRows(
     });
     if (live !== null) await deriveRowWidgetsOnLiveBubble(ctx, live, widgets);
   }
+  // QUEUE MODE (lib/liveTail.ts, E4): a recording row stored now releases the hold of its
+  // run's queue bubble — the row and the text it withdrew swap in this transaction.
+  const paired = await pairStoredRows(
+    ctx,
+    a.chatId,
+    stored.flatMap((w) =>
+      w.row.runId === undefined || w.row.messageId !== undefined
+        ? []
+        : [{ rowId: w.row._id, seq: w.row.seq, runId: w.row.runId, ...(w.text !== undefined ? { text: w.text } : {}) }],
+    ),
+  );
+  budget.queries += paired.reads;
+  // The runs this transaction's reads did not reach: their own transaction, next.
+  if (paired.rest.length > 0) {
+    await ctx.scheduler.runAfter(0, internal.transcriptProjection.pairQueueRunsLater, { chatId: a.chatId, runs: paired.rest });
+  }
   const textedRuns = [...new Set(stored.flatMap((w) => (w.row.runId === undefined ? [] : [w.row.runId])))];
   return { inserted, updated, maxSeq, seqByRun, textedRuns, spawnIds, awaitedCutRuns };
 }
@@ -994,6 +1014,9 @@ async function upsertRuns(
   observations: Map<string, RunObservation[]>,
   seqByRun: Map<string, { first: number; last: number }>,
 ): Promise<void> {
+  // The runs whose explicit terminal this apply records: a queue bubble's wait on rows it could
+  // not name ends there (lib/liveTail.ts OVERFLOW_REF, codex 0.106.0 pass 22).
+  const settled: string[] = [];
   for (const [runId, list] of observations) {
     const stored = await ctx.db
       .query("transcriptRuns")
@@ -1010,6 +1033,7 @@ async function upsertRuns(
       if (before !== status && o.at !== undefined) terminalAt = o.at;
       if (o.emptyFinal === true && before !== status) emptyFinal = true;
     }
+    if (!isExplicitTerminal(stored?.status) && isExplicitTerminal(status)) settled.push(runId);
     const span = seqByRun.get(runId);
     const firstSeq =
       span === undefined ? stored?.firstSeq : Math.min(stored?.firstSeq ?? span.first, span.first);
@@ -1043,6 +1067,13 @@ async function upsertRuns(
         updatedAt: a.now,
       });
     }
+  }
+  // Their own transaction: the pairing reads whole bubbles (lib/liveTail.ts `pairQueueRuns`).
+  if (settled.length > 0) {
+    await ctx.scheduler.runAfter(0, internal.transcriptProjection.pairQueueRunsLater, {
+      chatId: a.chatId,
+      runs: settled.map((runId) => ({ runId, sessionKey: a.sessionKey })),
+    });
   }
 }
 
@@ -3167,5 +3198,17 @@ export const projectionReportInternal = internalQuery({
       .take(16);
     const retractedRows = cursors.reduce((n, c) => n + (c.retractedRows ?? 0), 0);
     return { ...report, display: await displayReport(ctx, id), retractedRows };
+  },
+});
+
+/** QUEUE MODE (lib/liveTail.ts `pairQueueRuns`): the runs an apply's pairing did not reach in
+ *  its transaction, each continuation taking what its own reads allow. */
+export const pairQueueRunsLater = internalMutation({
+  args: { chatId: v.id("chats"), runs: v.array(v.object({ runId: v.string(), sessionKey: v.string() })) },
+  returns: v.null(),
+  handler: async (ctx, { chatId, runs }) => {
+    const done = await pairQueueRuns(ctx, chatId, runs);
+    if (done.rest.length > 0) await ctx.scheduler.runAfter(0, internal.transcriptProjection.pairQueueRunsLater, { chatId, runs: done.rest });
+    return null;
   },
 });

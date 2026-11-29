@@ -489,6 +489,10 @@ describe("RPC scope derivation (W10)", () => {
       // lists the parent's children as the Control UI does (`spawnedBy`,
       // child-session-data.ts:9-17); `operator.read`.
       "sessions.list",
+      // Queue mode (0.106.0, OpenClaw ≥ 2026.10.33): the conversation socket's own rows,
+      // per key, as the Control UI subscribes — `{key}` only (no `includeApprovals`, no
+      // `mode`), the order the row ledger reads them in (providers/openclaw/row-ledger.ts).
+      "sessions.messages.subscribe",
       "sessions.patch",
       "sessions.reset",
       "sessions.compact",

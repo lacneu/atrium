@@ -63,6 +63,8 @@ import {
   chatHistoryParams,
 } from "./core/rpc-params.js";
 import { errForLog } from "./core/log-safe-error.js";
+import { liveTextIsTail } from "./providers/openclaw/normalizer.js";
+import { RowLedger } from "./providers/openclaw/row-ledger.js";
 
 // Stable errorCode for a bridge-side infrastructure end (socket drop / crash
 // mid-turn): the UI maps it to "connection lost — retry", never the user
@@ -311,6 +313,8 @@ class Session implements BridgeSession {
   readonly childRows: ChildRowStatus | null;
   /** See BridgeSession.transcriptShadow. */
   readonly transcriptShadow: TranscriptShadow;
+  /** QUEUE MODE: the rows read on this socket, for the repère of each `replace` (row-ledger.ts). */
+  readonly rowLedger = new RowLedger();
   /** PROJECTION `on` (final design step 2): copies the files this session's transcript
    *  rows carry, once, by artifact id. Absent when the instance gave no copy environment. */
   readonly artifactCopier: ArtifactCopier | null;
@@ -502,16 +506,9 @@ class Session implements BridgeSession {
       // write is owed, nothing is posted (the read is asked again).
       beforeApply: () => this.runManager.runLinksRecorded(),
       // The live overlay's transcript facts (phase 3).
-      onUserRow: (row) => {
-        void this.runManager.onUserRow(row).catch((e) =>
+      onUserRow: (row, rowsBefore) => {
+        void this.runManager.onUserRow(row, rowsBefore).catch((e) =>
           console.error("[send] steer split failed (non-fatal):", errForLog(e)),
-        );
-      },
-      // The transcript recorded a visible assistant row: what an emptied live stream is
-      // read against (2026.10.33 withdraws recorded text from the stream).
-      onAssistantRow: (row) => {
-        void this.runManager.onAssistantRow(row).catch((e) =>
-          console.error("[stream] recorded row not noted (non-fatal):", errForLog(e)),
         );
       },
       onInputDropped: (sendId) => this.runManager.noteInputDropped(sendId),
@@ -917,6 +914,22 @@ class Session implements BridgeSession {
         // EVERY reader below — the turn, the transcript's terminal observation, the
         // sub-agent anchors — or each would know the run by a different name.
         const frame = this.runManager.canonicalFrame(winner.value);
+        // QUEUE MODE (OpenClaw ≥ 2026.10.33): this session's transcript rows, subscribed on
+        // THIS socket per key — read in the gateway's order, before the `replace` that
+        // withdraws their text (providers/openclaw/row-ledger.ts). They feed the row ledger
+        // and the reconciler, never the turn's feed.
+        if (frame.type === "event" && (frame.event === "session.message" || frame.event === "sessions.changed")) {
+          const payload = (frame.payload ?? {}) as Record<string, unknown>;
+          // Its own key only, as the session-events hub routes them (session-events.ts).
+          if (payload.sessionKey !== this.sessionKey) continue;
+          if (frame.event === "session.message") {
+            this.rowLedger.note(payload, this.transcriptShadow.displayRowOf(payload));
+            this.transcriptShadow.onSessionMessage(payload);
+          } else {
+            this.transcriptShadow.onSessionsChanged(payload);
+          }
+          continue;
+        }
         // Capture the live message BEFORE the feed: the frame that FINALIZES a
         // turn clears currentMessageId inside feed(), and the observer below
         // would then see null for the turn's own final — losing the anchor an
@@ -1820,6 +1833,21 @@ export class SessionRegistry {
     this.owedLateLinks.delete(chatId);
     if (owed !== undefined && owed.sessionKey === session.sessionKey) session.runManager.adoptOwedLateLinks(owed.links);
     session.startConsumer();
+    // QUEUE MODE (OpenClaw ≥ 2026.10.33): this session's transcript rows on THIS socket,
+    // per key, as the Control UI subscribes (ui/src/pages/chat/chat-gateway.ts) — the gateway
+    // publishes a recorded row before the `replace` that withdraws its text, and only one
+    // connection keeps that order (row-ledger.ts). Per key, never `sessions.subscribe`: that
+    // one pushes every session's traffic through the turn's consumer (2026-07-26, above).
+    // Measured on the bench: GO with `spawn-parallel-merge` (2026-11-26). Best-effort: a
+    // refusal leaves the repère unknown, and the bubble's text is written without one.
+    if (liveTextIsTail(connection.gatewayVersion)) {
+      session.runManager.setRowLedger(session.rowLedger);
+      void connection
+        .request("sessions.messages.subscribe", { key: session.sessionKey }, 10_000)
+        .catch((err: unknown) =>
+          console.warn(`[session] chat ${chatId}: per-key row subscription refused (non-fatal): ${errForLog(err)}`),
+        );
+    }
     this.sessions.set(chatId, session);
     {
       const hist = this.recentChatKeys.get(chatId) ?? [];

@@ -67,16 +67,99 @@ function rowFileContent(seg: Extract<RowSegment, { kind: "file" }>): ContentPart
 }
 
 /** An active bubble with rows: the rows' composition as its text, and the live tail (what
- *  the live cumulative text says past the rows' prefix). Any other bubble as it is. */
-function withActiveRows(message: ConvexMessageView): { message: ConvexMessageView; liveTail: string | null } {
+ *  the live cumulative text says past the rows' prefix). A QUEUE-mode bubble with rows,
+ *  streaming or settled: the rows, then its own text AS IS — the gateway already withdrew
+ *  what the rows hold, and Convex moves the rows with that text (convex/lib/liveTail.ts).
+ *  Any other bubble as it is. */
+function withActiveRows(message: ConvexMessageView): {
+  message: ConvexMessageView;
+  liveTail: string | null;
+  lead: string | null;
+  /** The whole answer as the reader sees it, for the verbatim Source view and a citation:
+   *  the view's text is only what the row layout indexes (codex 0.106.0 pass 8). */
+  rawText: string;
+} {
   const active = message.activeRows;
-  if (message.status !== "streaming" || active === undefined) return { message, liveTail: null };
+  if (message.liveTail === true && active !== undefined) {
+    const own = active.tail ?? "";
+    const lead = active.lead ?? "";
+    return {
+      rawText: [lead, active.text, own].filter((p) => p.trim() !== "").join("\n\n"),
+      message: {
+        ...message,
+        text: active.text,
+        // A settled bubble's row layout rides inside `activeRows` (convex/messages.ts).
+        ...(active.rowLayout !== undefined ? { rowLayout: active.rowLayout, rowFiles: active.rowFiles } : {}),
+      },
+      liveTail: own.trim() !== "" ? own : null,
+      lead: lead.trim() !== "" ? lead : null,
+    };
+  }
+  if (message.status !== "streaming" || active === undefined) return { message, liveTail: null, lead: null, rawText: message.text };
   const live = message.text ?? "";
   // No live text overlaid (the view's own text is the composition): nothing in progress.
+  // The rows are named under the bubble's own run, a late-linked one's included
+  // (convex/messages.ts `activeRowLayout`).
   const tail = live === active.text || message.runId === undefined ? null : activeBubbleTail(active.persisted, live, message.runId);
   // Exactly as the resolver returns it (codex review 8): its leading spaces can be Markdown
   // (an indented code block); `trim` only decides whether there is anything to show.
-  return { message: { ...message, text: active.text }, liveTail: tail !== null && tail.trim() !== "" ? tail : null };
+  return {
+    message: { ...message, text: active.text },
+    liveTail: tail !== null && tail.trim() !== "" ? tail : null,
+    lead: null,
+    // The live cumulative text IS the whole answer.
+    rawText: live,
+  };
+}
+
+/** The whole answer a bubble shows, as its verbatim Source view takes it (`withActiveRows`
+ *  `rawText`): for a queue-mode bubble, its lead, its rows and its own text — its view's text
+ *  is a copy that may be cut. What a display group's Copy, Read aloud and quote take (codex
+ *  0.106.0 pass 20). */
+export function answerTextOf(message: ConvexMessageView): string {
+  return withActiveRows(message).rawText;
+}
+
+/** What a download (Markdown, JSON) takes of a bubble: its live text laid over it while it
+ *  streams, then — a queue-mode bubble — its whole answer as the thread shows it (its view's
+ *  `text` may be a cut copy, or miss a row: codex 0.106.0 pass 35). */
+export function exportTextOf(message: ConvexMessageView, live: string | undefined): string {
+  const shown = live !== undefined ? overlayLiveText(message, live) : message;
+  return shown.liveTail === true ? answerTextOf(shown) : shown.text;
+}
+
+/** The live text of a STREAMING bubble laid over its view (src/chat/useConvexChatRuntime.ts):
+ *  in its text — or, for a queue-mode bubble whose rows speak, as the text shown after them
+ *  (`activeRows.tail`), the view's text being the composition its row layout indexes. */
+export function overlayLiveText<M extends ConvexMessageView>(message: M, live: string): M {
+  if (message.liveTail === true && message.activeRows !== undefined) {
+    return { ...message, activeRows: { ...message.activeRows, tail: live } };
+  }
+  // A queue-mode merge: its parent reply stays at the head (never in the live text).
+  if (message.liveTail === true && message.queueLead !== undefined && message.queueLead !== "") {
+    return { ...message, text: live.trim() === "" ? message.queueLead : `${message.queueLead}\n\n${live}` };
+  }
+  return { ...message, text: live };
+}
+
+/** A queue-mode segment a steer cut left with nothing of its own (no row, no text, no part,
+ *  no error): not shown — what it streamed moved to the next segment (design Q3). */
+export function isEmptyQueueSegment(message: ConvexMessageView): boolean {
+  return (
+    message.role === "assistant" &&
+    message.liveTail === true &&
+    message.status === "complete" &&
+    message.text.trim() === "" &&
+    (message.rowLayout ?? []).length === 0 &&
+    (message.activeRows?.rowLayout ?? []).length === 0 &&
+    message.parts.length === 0 &&
+    (message.error ?? "") === "" &&
+    // Nothing of its own anywhere it can say it (codex 0.106.0 pass 1): a text after its
+    // rows, a lead before them.
+    (message.activeRows?.tail ?? "").trim() === "" &&
+    (message.activeRows?.lead ?? "").trim() === "" &&
+    (message.queueLead ?? "").trim() === ""
+  );
 }
 
 /** 0.103.0 — the model's reasoning, as a data part rendered by `ThinkingBlock`. `live` is
@@ -376,7 +459,7 @@ export function convertConvexMessage(
   // AN ACTIVE BUBBLE WHOSE ROWS ALREADY SPEAK (codex review 7): the rows are shown as a
   // settled bubble's, and the live text adds only the message still being written — its
   // cumulative text minus the prefix the rows hold (streamTail.ts, the Control UI's rule).
-  const { message, liveTail } = withActiveRows(incoming);
+  const { message, liveTail, lead, rawText } = withActiveRows(incoming);
   const content: ContentPart[] = [];
   const toolParts: ToolActivityPart[] = [];
   const anchored: AnchoredActivity[] = [];
@@ -524,6 +607,8 @@ export function convertConvexMessage(
     message.role === "assistant" && !settledBody && withReplies[withReplies.length - 1]?.kind === "text"
       ? withReplies.length - 1
       : -1;
+  // A queue-mode merge's parent reply, before the rows (convex/lib/liveTail.ts `queueLeadOf`).
+  if (lead !== null) pushBodyText(content, lead, renderedViewIds, false);
   if (segments !== null) {
     for (const seg of segments) {
       if (seg.kind === "thinking") {
@@ -604,7 +689,7 @@ export function convertConvexMessage(
 
   // The work notes the rows do not hold yet, then the message still being written.
   for (const n of liveNotes) content.push(commentaryContent(n.key, n.text));
-  if (liveTail !== null) pushBodyText(content, liveTail, renderedViewIds, true);
+  if (liveTail !== null) pushBodyText(content, liveTail, renderedViewIds, message.status === "streaming");
   // A reasoning block is live while the bubble runs and no answer follows it; settled as
   // soon as the answer begins, and on every settled bubble.
   settleThinkingBlocks(content, message.status === "streaming");
@@ -839,7 +924,7 @@ export function convertConvexMessage(
         // what was typed/sent; for the assistant turn it is the gateway's final
         // text. The trust guarantee that lets a user verify a word was not
         // silently changed (see docs note in ConvexChat MessageSource).
-        rawText: message.text,
+        rawText,
         // QUOTE-REPLY: the passages this user turn replies to. The bubble renders
         // one collapsed clickable header per passage from the stored excerpt
         // (display truth even if the quoted message is deleted);

@@ -323,6 +323,7 @@ import {
   type RespondOutcome,
 } from "./agent-request-respond.js";
 import { errForLog } from "./core/log-safe-error.js";
+import { liveTextIsTail } from "./providers/openclaw/normalizer.js";
 
 /** The widget-document relay's cache and concurrency bound (one per bridge process). */
 const canvasViewCache = new CanvasViewCache();
@@ -4061,6 +4062,10 @@ export interface SpeakerSource {
    *  alone: `to` stops consuming its own native copies of that run. False when
    *  `from` is no longer held and open: nothing was routed. */
   route(from: OpenClawConnection, runId: string, to: OpenClawConnection): boolean;
+  /** QUEUE MODE (OpenClaw ≥ 2026.10.33): subscribe `sessionKey`'s transcript rows on
+   *  `from`, per key, before a run it carries starts — so the rows of that run reach the
+   *  owner's socket in the run's own order, with its frames (row-ledger.ts). Best-effort. */
+  subscribeRows?(from: OpenClawConnection, sessionKey: string): Promise<void>;
   /** Undo `route`: the gateway REFUSED the send, so the run never started. */
   unroute(from: OpenClawConnection, runId: string): void;
   /** The send got NO answer (socket closed, timeout): hand the run back to `to`
@@ -4109,6 +4114,7 @@ export const defaultSpeakers: SpeakerSource = {
       ),
     ),
   route: (from, runId, to) => speakerPool.route(from, runId, to),
+  subscribeRows: (from, sessionKey) => speakerPool.subscribeRows(from, sessionKey),
   unroute: (from, runId) => speakerPool.unroute(from, runId),
   abandon: (from, runId) => speakerPool.abandon(from, runId),
 };
@@ -4247,6 +4253,10 @@ export async function sendAsSpeaker(
   // run can reach either socket ahead of its route.
   const runId = typeof params.idempotencyKey === "string" ? params.idempotencyKey : "";
   if (runId === "") return await send(conn);
+  // Queue mode: the run's rows on the socket that carries it, before it starts.
+  if (liveTextIsTail(speakerConn.gatewayVersion) && runSessionKey !== "") {
+    await speakers.subscribeRows?.(speakerConn, runSessionKey);
+  }
   if (!speakers.route(speakerConn, runId, conn)) {
     // The participant's socket closed after it was acquired (during the proof
     // above): nothing was routed, nothing sent. The hold was JUST proven, so the

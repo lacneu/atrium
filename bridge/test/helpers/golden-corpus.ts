@@ -209,6 +209,9 @@ export async function replay<W extends RecordingWriter = RecordingWriter>(
   reread?: (gap: LiveTextGap, index: number) => GatewayFrame | null,
 ): Promise<W> {
   const manager = new RunManager(`chat-${fx.header.scenario}`, fx.header.sessionKey, writer);
+  // The version the capture was taken from, as the connection's handshake states it: the
+  // live-text mode depends on it (normalizer.ts `liveTextIsTail`).
+  manager.setGatewayVersionSource(() => fx.header.gatewayVersion);
   const base = fx.entries.find((e) => e.receivedAt !== null)?.receivedAt ?? 0;
   // Seconds, like every clock the reading stack is given, anchored away from zero so no
   // code can confuse "start of capture" with "no time at all".

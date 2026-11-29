@@ -28,7 +28,7 @@ import {
   readTurnRetry,
   type NormalizedEvent,
 } from "./events.js";
-import { ConvexIngestError, type ConvexWriter, type FinalizeStatus, type ToolPart } from "../convex-writer.js";
+import { ConvexIngestError, type ConvexWriter, type FinalizeStatus, type RowsMark, type ToolPart } from "../convex-writer.js";
 import { announcedChildKey } from "../providers/openclaw/run-families.js";
 import { cronPartFromTool } from "./cron-part.js";
 import {
@@ -438,6 +438,21 @@ export class TurnSink {
 
   // Buffered final from message.final, applied when the paired run.status lands.
   private pendingFinalText = "";
+  /** QUEUE MODE (providers/openclaw/normalizer.ts `liveTextIsTail`): this turn's live text
+   *  is the gateway's stream tail, which every text write states (`tail`) — the sink's own
+   *  writes of the turn included, its finalize first (Convex reads a finalize without it
+   *  as the end of queue mode). Learned from the events, or from the provider's mode
+   *  (`setLiveTextTailSource`); never decided here. */
+  private textTail = false;
+  private liveTextTailSource: () => boolean = () => false;
+  /** Queue mode, from message.final: the gateway retired part of the run, and its whole
+   *  text (null: nothing retired). */
+  private pendingFinalComplete: string | null = null;
+  /** Queue mode, from message.final: the turn resumed a bubble and never learned its text
+   *  (normalizer.ts `tailUnknown`) — the finalize keeps what Convex holds. */
+  private pendingKeepText = false;
+  /** Queue mode: the repère the terminal was read with (providers/openclaw/row-ledger.ts). */
+  private pendingFinalRows: RowsMark | undefined = undefined;
   private pendingFinalError: string | null = null;
   // Stable failure class from message.final — the gateway's own errorKind when it
   // sends one, otherwise a class the bridge's text classifier minted from the
@@ -793,9 +808,15 @@ export class TurnSink {
    * a turn may have begun since, and nothing of this sink's turn is read or moved.
    * False: the message does not hold the text.
    */
-  async completeSettledText(messageId: string, runId: string, text: string): Promise<boolean> {
+  async completeSettledText(
+    messageId: string,
+    runId: string,
+    text: string,
+    /** Queue mode: the text REPLACES the bubble's own, with its repère. */
+    opts?: { tail: true; rows?: RowsMark },
+  ): Promise<boolean> {
     if (this.writer.completeSettledText === undefined) return false;
-    return await this.writer.completeSettledText({ messageId, runId, text });
+    return await this.writer.completeSettledText({ messageId, runId, text, ...(opts ?? {}) });
   }
 
   /**
@@ -804,7 +825,12 @@ export class TurnSink {
    * segment placed after the steered message. Returns whether a split happened (no
    * bubble yet, or a bubble no longer streaming, has nothing to cut).
    */
-  async splitSegment(afterMessageId: string | null, segmentText?: string): Promise<boolean> {
+  async splitSegment(
+    afterMessageId: string | null,
+    segmentText?: string,
+    /** Queue mode: the cut states it (the settled segment shows its rows). */
+    opts?: { tail?: true },
+  ): Promise<boolean> {
     const current = this.messageId;
     if (this.turnActive && this.pendingOpen && this.projection) {
       // Nothing visible yet: the cut is a fact the bubble will be born with (its segment).
@@ -825,7 +851,10 @@ export class TurnSink {
     ) {
       await this.writer.appendDelta(current, this.sentinelGate);
     }
-    const next = await this.writer.splitSegment(current, afterMessageId, text);
+    const next =
+      opts?.tail === true
+        ? await this.writer.splitSegment(current, afterMessageId, text, { tail: true })
+        : await this.writer.splitSegment(current, afterMessageId, text);
     if (next === null) return false;
     // A card keeps the segment it was opened in: a card still open across a SECOND cut
     // already has its home, and moving it would finish it in the wrong bubble.
@@ -838,6 +867,21 @@ export class TurnSink {
     this.visibleLineStart = 0;
     this.sentinelGate = "";
     return true;
+  }
+
+  /** Where the provider's live-text mode is read from (OpenClaw: the gateway's version). */
+  setLiveTextTailSource(source: () => boolean): void {
+    this.liveTextTailSource = source;
+  }
+
+  private get inTailMode(): boolean {
+    return this.textTail || this.liveTextTailSource();
+  }
+
+  /** The trailing writer argument that states queue mode (`inTailMode`); none otherwise, so
+   *  a cumulative turn's writes are the calls they always were. */
+  private tailOpts(rows?: RowsMark): [] | [{ tail: true; rows?: RowsMark }] {
+    return this.inTailMode ? [{ tail: true, ...(rows !== undefined ? { rows } : {}) }] : [];
   }
 
   /** The message a tool card's write goes to: the segment it was opened in. */
@@ -915,6 +959,10 @@ export class TurnSink {
     // on the normal path (a finalized turn already left turnActive false).
     this.turnActive = false;
     this.pendingFinalText = "";
+    this.textTail = false;
+    this.pendingFinalComplete = null;
+    this.pendingKeepText = false;
+    this.pendingFinalRows = undefined;
     this.pendingFinalError = null;
     this.pendingFinalErrorKind = null;
     this.pendingDiscardStream = false;
@@ -1259,10 +1307,28 @@ export class TurnSink {
     return false;
   }
 
+  /** Open the turn's bubble (`createBubble`), in queue mode marked as one at once. */
+  private async openBubble(runId: string | null, segment: number): Promise<string | null> {
+    const id = await this.createBubble(runId, segment);
+    // QUEUE MODE: the bubble says so at once, with an empty live text (convex/stream.ts
+    // `setSnapshot`, a no-op on the text). A recording row of its run stored before its
+    // first stream write would otherwise be read as a cumulative bubble's, then masked
+    // when the stream enters queue mode, then shown again once paired. Best-effort: the
+    // stream's first write says it all the same.
+    if (id !== null && this.inTailMode) {
+      try {
+        await this.writer.setSnapshot(id, "", false, undefined, { tail: true });
+      } catch (e) {
+        console.warn(`[sink] queue-mode opening of the bubble not written (non-fatal): ${errForLog(e)}`);
+      }
+    }
+    return id;
+  }
+
   /** The one `startAssistant` of this sink. A projected turn says so (0.102.1): Convex
    *  stamps the bubble, and its end is the gateway's, never the stuck-stream watchdog's.
    *  The argument list is unchanged for any other turn. */
-  private openBubble(runId: string | null, segment: number): Promise<string | null> {
+  private createBubble(runId: string | null, segment: number): Promise<string | null> {
     if (this.projection) {
       return this.writer.startAssistant(
         this.chatId,
@@ -1396,7 +1462,8 @@ export class TurnSink {
             const nl = text.lastIndexOf("\n");
             if (nl !== -1) this.visibleLineStart = this.visibleTextLen + nl + 1;
             this.visibleTextLen += text.length;
-            await this.writer.appendDelta(messageId, text);
+            if (event.tail === true) this.textTail = true;
+            await this.writer.appendDelta(messageId, text, ...this.tailOpts());
           }
           break;
         }
@@ -1425,11 +1492,13 @@ export class TurnSink {
           // that does not exist in the reply the user is reading.
           // The producing path rides along (closed vocabulary, structural only) so
           // a refusal by the guard names the frame that wrote it.
+          if (event.tail === true) this.textTail = true;
           const snapApplied = await this.writer.setSnapshot(
             messageId,
             snap,
             snapReplace,
             asSnapshotSource(event.snapshotSource),
+            ...this.tailOpts(rowsMarkOf(event.rows)),
           );
           if (snapApplied !== false) {
             this.sawVisibleText = snap.trim().length > 0;
@@ -1910,6 +1979,11 @@ export class TurnSink {
         case "message.final": {
           // Buffer; the paired run.status decides complete vs error vs aborted.
           this.pendingFinalText = asString(event.text);
+          if (event.tail === true) this.textTail = true;
+          this.pendingKeepText = event.tail === true && event.keepText === true;
+          this.pendingFinalComplete =
+            event.tail === true && event.retired === true ? asString(event.complete) : null;
+          this.pendingFinalRows = event.tail === true ? rowsMarkOf(event.rows) : undefined;
           this.pendingFinalError =
             event.error === undefined || event.error === null
               ? null
@@ -2324,7 +2398,7 @@ export class TurnSink {
       earlyText
     ) {
       try {
-        await this.writer.setSnapshot(messageId, earlyText, undefined, "early_text_media");
+        await this.writer.setSnapshot(messageId, earlyText, undefined, "early_text_media", ...this.tailOpts());
       } catch (e) {
         console.error(
           "[sink] early text snapshot failed (non-fatal):",
@@ -2393,7 +2467,7 @@ export class TurnSink {
       this.sentinelGate.trim() !== "NO_REPLY"
     ) {
       try {
-        await this.writer.appendDelta(messageId, this.sentinelGate);
+        await this.writer.appendDelta(messageId, this.sentinelGate, ...this.tailOpts());
       } catch {
         /* best-effort — the final text below still carries the full reply */
       }
@@ -2416,7 +2490,13 @@ export class TurnSink {
     // ONLY when the reply is otherwise empty, which is the condition upstream's
     // own description states ("an otherwise-silent … parent turn"): text the model
     // actually wrote always wins, and the acknowledgment never appends to it.
-    if (replyText.trim() === "" && this.yieldAcknowledgment !== null) {
+    // (Queue mode: a tail the gateway retired whole is no silence — the rows hold the
+    // reply, and `complete` says what it was.)
+    if (
+      replyText.trim() === "" &&
+      (this.pendingFinalComplete ?? "").trim() === "" &&
+      this.yieldAcknowledgment !== null
+    ) {
       replyText = this.yieldAcknowledgment;
     }
     let effectiveStatus = status;
@@ -2700,6 +2780,12 @@ export class TurnSink {
           ? { finalizeCause: this.pendingDiagFinalizeCause }
           : {}),
         ...(this.projection && effectiveStatus === "complete" ? { dropIfEmpty: true } : {}),
+        ...(this.inTailMode ? { tail: true as const } : {}),
+        ...(this.inTailMode && this.pendingKeepText && replyText === "" ? { keepText: true as const } : {}),
+        ...(this.inTailMode && this.pendingFinalComplete !== null
+          ? { retired: true as const, complete: this.pendingFinalComplete }
+          : {}),
+        ...(this.inTailMode && this.pendingFinalRows !== undefined ? { rows: this.pendingFinalRows } : {}),
       },
     );
     this.lastSettled = { messageId, runId: this.turnRunId, text: replyText };
@@ -2886,9 +2972,11 @@ function eventIsVisible(event: NormalizedEvent): boolean {
     case "message.final": {
       // An ERRORED final counts as visible even with no text: a failed announce
       // must surface as an error banner, never vanish silently (codex P2).
-      const ev = event as { text?: unknown; error?: unknown };
+      const ev = event as { text?: unknown; error?: unknown; retired?: unknown; complete?: unknown };
       return (
         meaningfulText(asString(ev.text)) ||
+        // Queue mode: a run the gateway retired whole spoke all the same (its rows hold it).
+        (ev.retired === true && meaningfulText(asString(ev.complete))) ||
         (ev.error != null && asString(ev.error) !== "")
       );
     }
@@ -3004,4 +3092,12 @@ function mediaItems(value: unknown): MediaItem[] {
     }
   }
   return items;
+}
+
+/** A repère carried by an event (providers/openclaw/row-ledger.ts), as the writer sends it. */
+function rowsMarkOf(raw: unknown): RowsMark | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const { through, needed } = raw as { through?: unknown; needed?: unknown };
+  if (typeof through !== "number" || !Array.isArray(needed)) return undefined;
+  return { through, needed: needed as RowsMark["needed"] };
 }

@@ -956,6 +956,18 @@ async function executePlan(
             ...(textChanged ? { text: w.text } : {}),
             // The row layout (final design step 3) goes with the composition it indexes.
             ...(w.layout !== undefined ? { rowLayout: w.layout } : {}),
+            // E9 (lib/liveTail.ts): the composition replaces the queue state with it.
+            ...(w.layout !== undefined && fresh.liveTail === true
+              ? {
+                  liveTail: undefined,
+                  liveRowsSeq: undefined,
+                  pendingTail: undefined,
+                  pendingRowsThrough: undefined,
+                  pendingRowsNeeded: undefined,
+                  liveTailText: undefined,
+                  queueLead: undefined,
+                }
+              : {}),
             updatedAt: now,
           });
         }

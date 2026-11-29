@@ -15,7 +15,7 @@ import { useConvex, useMutation, useQuery } from "convex/react";
 import { api } from "./convexApi";
 import type { Id } from "./convexApi";
 import type { ConvexId, ConvexMessageView, PhaseRetry } from "./convexTypes";
-import { convertConvexMessage } from "./convertMessage";
+import { answerTextOf, convertConvexMessage, isEmptyQueueSegment, overlayLiveText } from "./convertMessage";
 import { displayGroupPlaces, groupInputsChanged, groupInputsOf, type GroupInputs } from "./displayGroups";
 import {
   attachmentParts,
@@ -253,7 +253,7 @@ export function useConvexChatRuntime({ chatId }: UseConvexChatRuntimeArgs) {
     api.messages.getStreamingText,
     chatId ? { chatId: chatId as Id<"chats"> } : "skip",
   ) as
-    | { messageId: Id<"messages">; text: string; chunkSeq?: number }[]
+    | { messageId: Id<"messages">; text: string; chunkSeq?: number; liveTail?: true }[]
     | undefined;
 
   // SSE transport (Phase 3, behind a flag): when enabled, the live text of the active
@@ -270,7 +270,11 @@ export function useConvexChatRuntime({ chatId }: UseConvexChatRuntimeArgs) {
     api.messages.getChatStreamTransport,
     chatId ? { chatId: chatId as Id<"chats"> } : "skip",
   );
-  const sseEnabled = streamTransport === "sse" || sseDevOverride();
+  // QUEUE MODE (convex/lib/liveTail.ts): the bubble's rows and its live text move together
+  // in one Convex transaction, which the reactive queries deliver together and an SSE chunk
+  // cannot — such a stream is read reactively whatever the transport (design Q4).
+  const sseEnabled =
+    (streamTransport === "sse" || sseDevOverride()) && streamingRows?.[0]?.liveTail !== true;
   // Delivery recorder (Phase 5): when SSE is the display, the recorder must close segment C
   // at the SSE receipt, not the parallel reactive one. The SSE hook stamps t4 here as each
   // correlated chunk arrives; the recorder (below) drains these when SSE is active.
@@ -646,6 +650,7 @@ export function useConvexChatRuntime({ chatId }: UseConvexChatRuntimeArgs) {
       // an announce-merge reopen (same messageId, fresh live row).
       if (
         sse !== null &&
+        msg.liveTail !== true &&
         sse.messageId === sseMessageId &&
         sse.generationKey === sseGenerationKey &&
         id === sseMessageId
@@ -661,8 +666,7 @@ export function useConvexChatRuntime({ chatId }: UseConvexChatRuntimeArgs) {
       }
       if (reactive !== undefined)
         return {
-          ...msg,
-          text: reactive.text,
+          ...overlayLiveText(msg, reactive.text),
           ...(reactive.phase !== undefined ? { phase: reactive.phase } : {}),
           ...(reactive.phaseRetry !== undefined ? { phaseRetry: reactive.phaseRetry } : {}),
         };
@@ -729,7 +733,7 @@ export function useConvexChatRuntime({ chatId }: UseConvexChatRuntimeArgs) {
     new Set(queuedTurns.flatMap((q) => (q.gateway && q.sendId !== undefined ? [q.sendId] : []))),
   );
   const visibleList = useMemo(
-    () => list.filter((m) => !isQueuedTurn(m)),
+    () => list.filter((m) => !isQueuedTurn(m) && !isEmptyQueueSegment(m)),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- isQueuedTurn reads a ref
     // `gatewayLive`: the gateway's queue goes stale or empties without the list changing.
     [list, gatewayLive],
@@ -821,10 +825,15 @@ export function useConvexChatRuntime({ chatId }: UseConvexChatRuntimeArgs) {
   // Phase 5: where each displayed bubble sits in its delegation chain's display group.
   // Recomputed only when the positions or a settled grouped text really change — never per
   // token (src/chat/displayGroups.ts `groupInputsChanged`).
-  const groupInputs = groupInputsOf(visibleList);
+  // A settled queue-mode bubble's text is a copy that may be cut: the group reads its whole
+  // answer (convertMessage.ts `answerTextOf`, codex 0.106.0 pass 20).
+  const groupList = visibleList.map((m) =>
+    m.liveTail === true && m.activeRows !== undefined && m.status !== "streaming" ? { ...m, text: answerTextOf(m) } : m,
+  );
+  const groupInputs = groupInputsOf(groupList);
   const groupMemo = useRef<{ inputs: GroupInputs; places: ReturnType<typeof displayGroupPlaces> } | null>(null);
   if (groupMemo.current === null || groupInputsChanged(groupMemo.current.inputs, groupInputs)) {
-    groupMemo.current = { inputs: groupInputs, places: displayGroupPlaces(visibleList) };
+    groupMemo.current = { inputs: groupInputs, places: displayGroupPlaces(groupList) };
   }
   const groupPlaces = groupMemo.current.places;
   // Projection `on`: the resumes the chat holds (handOffFacts.ts). Kept by VALUE, so a token

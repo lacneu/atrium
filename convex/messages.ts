@@ -59,7 +59,7 @@ import { DEFAULT_STREAM_TRANSPORT } from "./lib/instanceConfig";
 import { resolveTargetForChat } from "./routing";
 import { auditImpersonated } from "./lib/audit";
 import { deleteFilesByMessage } from "./lib/files";
-import { composeBubble, LAYOUT_MAX_FILES, LAYOUT_MAX_ROWS, type LayoutRow } from "./lib/bubbleProjection";
+import { LAYOUT_MAX_FILES, type LayoutRow } from "./lib/bubbleProjection";
 import { toPlanRow } from "./lib/bubbleProjectionStore";
 import {
   hydrateToolParts,
@@ -90,6 +90,7 @@ import { textIsYieldAcknowledgment, type YieldAckToolPart } from "./lib/toolOutc
 import { isTrashed } from "./lib/trash";
 import { releaseBlob, storageIdsOfPart } from "./lib/blobs";
 import { deletionTombstones, segmentOfRow, steerSeqsOf, tombstonedSegments } from "./lib/transcriptProjection";
+import { budgetSpent, bubbleRowsOf, composeWithOverflow, queueLeadOf, shownOfDoc, withoutLead, type RowsReadBudget } from "./lib/liveTail";
 import { meteredCtx, ReadBudgetExceeded, type ArmedReadMeter } from "./lib/meteredReads";
 import { deletionStart } from "./lib/displayGroupHead";
 import { traceRegressionSummary } from "./lib/streamTrace";
@@ -546,6 +547,17 @@ async function loadChatView(
     // `bare`: the newest message when it alone does not fit — its own fields and text,
     // WITHOUT its parts or rows (no read at all), marked `partsOmitted`. The conversation
     // opens and shows what the turn said; what it carried stays stored, unshown here.
+    // The rows' index reads and documents scanned by every bubble this view composes from its
+    // rows, together (codex 0.106.0 pass 26): Convex allows 4 096 index reads per call. A bubble
+    // the budget cannot compose whole shows its stored text.
+    const rowsBudget: RowsReadBudget = {
+      bytes: 0,
+      limit: Number.MAX_SAFE_INTEGER,
+      queries: 0,
+      queryLimit: VIEW_ROWS_QUERIES,
+      scanned: 0,
+      scanLimit: VIEW_ROWS_SCANNED,
+    };
     const viewOf = async (message: Doc<"messages">, bare: boolean) => {
         const partDocs: Doc<"messageParts">[] = [];
         if (!bare) {
@@ -565,11 +577,23 @@ async function loadChatView(
         // bubble (`rowLayout`): every other one costs exactly what it did.
         const rowFiles = rowLayout === undefined ? undefined : await rowFilesOf(ctx, message);
         // An ACTIVE bubble of a projected conversation: what its rows already say, now
-        // (codex review 6 — lib/viewReconcile.ts).
-        const active =
-          !bare && decidesDisplay && message.role === "assistant" && message.status === "streaming" && message.rowLayout === undefined
-            ? await activeRowLayout(ctx, message)
+        // (codex review 6 — lib/viewReconcile.ts) — a queue-mode one included, settled or not:
+        // its rows, then its own text (lib/liveTail.ts). A SETTLED queue bubble keeps its
+        // stored `text` (its rows then its own text, `materializeQueueText`) and carries no
+        // row layout: a tab on an older SPA reads a settled bubble's `text` alone (codex
+        // 0.106.0 pass 1), this SPA its rows and its own text whole (pass 3).
+        const settledQueue = message.liveTail === true && message.status !== "streaming";
+        const composedActive =
+          !bare &&
+          decidesDisplay &&
+          message.role === "assistant" &&
+          (message.status === "streaming" || message.liveTail === true) &&
+          message.rowLayout === undefined
+            ? await activeRowLayout(ctx, message, rowsBudget)
             : undefined;
+        // `null`: the view's rows budget could not compose it — its stored text shows, as is.
+        const rowsCut = composedActive === null;
+        const active = composedActive ?? undefined;
         const activeLayout = active?.layout;
         // The rows of an ACTIVE bubble are its layout too: the view, R4 and the SPA treat
         // them as a settled bubble's; the live text adds only the message still being
@@ -924,17 +948,59 @@ async function loadChatView(
           ...(rowLayout !== undefined ? { rowLayout: await layoutForView(rowLayout), rowFiles } : {}),
           ...(active !== undefined
             ? {
-                rowLayout: await layoutForView(active.layout),
-                rowFiles: layoutFiles,
-                // The composition is the text the layout indexes; the SPA overlays the live
-                // text and keeps only its tail (`activeRows.persisted`).
-                text: active.text,
+                ...(settledQueue
+                  ? {}
+                  : {
+                      rowLayout: await layoutForView(active.layout),
+                      rowFiles: layoutFiles,
+                      // The composition is the text the layout indexes; the SPA overlays the
+                      // live text and keeps only its tail (`activeRows.persisted`).
+                      text: active.text,
+                    }),
                 activeRows: {
                   text: active.text,
-                  persisted: active.persisted,
+                  // The rows' texts a CUMULATIVE live text is reduced by (src/chat/streamTail.ts).
+                  // None in queue mode: its live text holds no row (an older SPA, which reduces
+                  // whatever it is given, then reduces nothing — codex 0.106.0 pass 4).
+                  persisted: message.liveTail === true ? [] : active.persisted,
+                  // A SETTLED queue bubble's row layout, for this SPA only: an older SPA reads
+                  // a settled bubble's `text` alone (codex 0.106.0 pass 4).
+                  ...(settledQueue ? { rowLayout: await layoutForView(active.layout), rowFiles: layoutFiles } : {}),
+                  // Queue mode: the bubble's own text, shown AS IS after its rows (the live
+                  // text overlays it while it streams).
+                  ...(message.liveTail === true
+                    ? {
+                        tail:
+                          message.status === "streaming"
+                            ? withoutLead(message.liveText ?? message.text, queueLeadOf(message))
+                            : (message.liveTailText ?? message.text),
+                        // …and what it shows BEFORE its rows: a merge's parent reply.
+                        ...(queueLeadOf(message) !== "" ? { lead: queueLeadOf(message) } : {}),
+                      }
+                    : {}),
                 },
               }
             : {}),
+          // A SETTLED queue bubble NO row composes: its own text and lead, whole (codex 0.106.0
+          // pass 11) — its stored `text` is a copy cut to fit one document beside them.
+          ...(active === undefined &&
+          !rowsCut &&
+          !bare &&
+          settledQueue &&
+          message.rowLayout === undefined &&
+          message.liveTailText !== undefined
+            ? {
+                activeRows: {
+                  text: "",
+                  persisted: [],
+                  tail: message.liveTailText,
+                  ...(queueLeadOf(message) !== "" ? { lead: queueLeadOf(message) } : {}),
+                },
+              }
+            : {}),
+          ...(message.liveTail === true ? { liveTail: true as const } : {}),
+          // …a queue-mode merge's parent reply, for the live overlay of a bubble no row composes.
+          ...(message.liveTail === true && queueLeadOf(message) !== "" ? { queueLead: queueLeadOf(message) } : {}),
           ...(liveFileShas !== undefined && liveFileShas.length > 0 ? { liveFileShas } : {}),
           ...(bare ? { partsOmitted: true as const } : {}),
         };
@@ -1088,39 +1154,29 @@ type ActiveRows = {
   payloads: Map<string, ToolPayload>;
 };
 
-async function activeRowLayout(ctx: QueryCtx, message: Doc<"messages">): Promise<ActiveRows | undefined> {
-  if (message.runId === undefined || message.turnSessionKey === undefined) return undefined;
-  // The run under the name its ROWS carry: a bubble the live stream opened under a queued
-  // input's client run names its execution run beside it (stream.ts `linkRunBubble`) — the
-  // client name has no rows, no cuts.
-  const runId = message.transcriptRunId ?? message.runId;
-  const docs = await ctx.db
-    .query("transcriptRows")
-    .withIndex("by_chat_run", (q) => q.eq("chatId", message.chatId).eq("runId", runId))
-    .take(LAYOUT_MAX_ROWS);
-  const cuts = await steerSeqsOf(ctx, message.chatId, message.turnSessionKey, runId);
-  const held = await unassignedRowsHeld(ctx, message.chatId, message.turnSessionKey, runId);
-  const own = docs.filter(
-    (d) =>
-      d.sessionKey === message.turnSessionKey &&
-      d.role.toLowerCase() !== "user" &&
-      d.retracted !== true &&
-      (d.messageId === undefined ? !held : d.messageId === message._id) &&
-      (segmentOfRow(d.seq, cuts) ?? 0) === (message.runSegment ?? 0),
-  );
-  if (own.length === 0) return undefined;
+/** Index reads and documents scanned a chat view's row compositions may take together. */
+const VIEW_ROWS_QUERIES = 2_000;
+const VIEW_ROWS_SCANNED = 12_000;
+
+async function activeRowLayout(ctx: QueryCtx, message: Doc<"messages">, budget?: RowsReadBudget): Promise<ActiveRows | undefined | null> {
+  if (budgetSpent(budget)) return null;
+  // The rows of its run, session and segment, unplaced — under the name its ROWS carry (a
+  // bubble the live stream opened under a queued input's client run names its execution run
+  // beside it, stream.ts `linkRunBubble`); a queue bubble's due rows left out
+  // (lib/liveTail.ts `bubbleRowsOf`, shared with the text every other reader stores).
+  const selected = await bubbleRowsOf(ctx, message, budget);
+  if (selected === undefined) return undefined;
+  // Cut short by the view's budget — or, settled, by any bound: never a partial composition
+  // shown as the whole answer; its stored text shows (codex 0.106.0 passes 26-27). A bubble
+  // still streaming keeps the rows read, its live text after them.
+  if (!selected.complete && (budgetSpent(budget) || message.status !== "streaming")) return null;
+  const { runId } = selected;
   const rows = [];
   const persisted: ActiveRows["persisted"] = [];
   const toolBlocks: Array<NonNullable<Doc<"transcriptRowTexts">["blocks"]>[number]> = [];
   // The display order of the planner (`composeBubble`): seq, a segment before its owner,
   // segments in `chat.history`'s order — what the tail resolver consumes in turn.
-  for (const d of [...own].sort(
-    (a, b) =>
-      a.seq - b.seq ||
-      (b.streamSegment === true ? 1 : 0) - (a.streamSegment === true ? 1 : 0) ||
-      (a.segmentOrder ?? 0) - (b.segmentOrder ?? 0),
-  )) {
-    const doc = d.textSig === undefined ? null : await ctx.db.query("transcriptRowTexts").withIndex("by_row", (q) => q.eq("rowId", d._id)).first();
+  for (const { d, doc } of selected.rows) {
     // The messages upstream's resolver reads (src/chat/streamTail.ts): each visible assistant
     // row with its identity — its run (a row shown with a presentation owner names none of
     // its own), a keyed stream segment (commentary), its text.
@@ -1136,22 +1192,19 @@ async function activeRowLayout(ctx: QueryCtx, message: Doc<"messages">): Promise
         text: doc?.text ?? null,
       });
     }
-    rows.push(
-      toPlanRow(
-        d,
-        doc === null
-          ? undefined
-          : {
-              ...(doc.text !== undefined ? { text: doc.text } : {}),
-              ...(doc.yieldAck !== undefined ? { yieldAck: doc.yieldAck } : {}),
-              ...(doc.errorMessage !== undefined ? { errorMessage: doc.errorMessage } : {}),
-              ...(doc.blocksTruncated === true ? { blocksTruncated: true } : {}),
-              ...(doc.blocks !== undefined ? { blocks: doc.blocks } : {}),
-            },
-      ),
-    );
+    rows.push(toPlanRow(d, shownOfDoc(doc)));
   }
-  const { text, layout } = composeBubble(rows);
+  // The shown rows past the layout's bound: composed by the planner too, after the laid-out
+  // ones (lib/liveTail.ts `composeWithOverflow`, codex 0.106.0 passes 21-28).
+  const overflowRows = [];
+  for (const { d, doc } of selected.overflow) {
+    for (const b of doc?.blocks ?? []) if (b.type === "tool") toolBlocks.push(b);
+    if (d.role.toLowerCase() === "assistant") {
+      persisted.push({ role: "assistant", runId: d.presentationOwner === true ? null : (message.runId ?? null), text: doc?.text ?? null });
+    }
+    overflowRows.push(toPlanRow(d, shownOfDoc(doc)));
+  }
+  const { text, layout } = composeWithOverflow(rows, overflowRows);
   return layout.length > 0 || persisted.length > 0
     ? { layout, text, persisted, payloads: toolPayloadsOf(toolBlocks) }
     : undefined;
@@ -1173,10 +1226,11 @@ async function unassignedRowsHeld(
 /** The state of each file a bubble's rows name (final design step 3). */
 async function rowFilesOf(ctx: QueryCtx, message: Doc<"messages">): Promise<RowFileView[]> {
   const out: RowFileView[] = [];
-  // The layout's own bounds (lib/bubbleProjection.ts `LAYOUT_MAX_*`): it never holds more,
-  // so every file it renders is resolved here — never a generic "pending" past a reader cut.
+  // The layout's own bound on files (lib/bubbleProjection.ts `LAYOUT_MAX_FILES`), over EVERY
+  // row: a queue bubble's layout runs past LAYOUT_MAX_ROWS (its overflow, lib/liveTail.ts
+  // `composeWithOverflow`) and a row past it renders its files too (codex 0.106.0 pass 29).
   let files = 0;
-  for (const row of (message.rowLayout ?? []).slice(0, LAYOUT_MAX_ROWS)) {
+  for (const row of message.rowLayout ?? []) {
     for (const f of row.files ?? []) {
       if (++files > LAYOUT_MAX_FILES) return out;
       // A remote https reference: shown as is, never copied (no record to read).
@@ -1244,20 +1298,27 @@ export function withDisplayDecisions<
     rowLayout?: Doc<"messages">["rowLayout"];
     rowFiles?: RowFileView[];
     liveFileShas?: ReadonlyArray<{ storageId: string; sha256?: string }>;
+    /** A settled queue bubble's layout rides here (its top-level one stays absent for an
+     *  older SPA): it is deduplicated like any (codex 0.106.0 pass 5). */
+    activeRows?: { text: string; rowLayout?: Doc<"messages">["rowLayout"]; rowFiles?: RowFileView[] };
   },
 >(messages: M[]): Array<M & { displayHidden?: DedupDecision[] }> {
   const bubbles: DedupBubble[] = [];
   for (const m of messages) {
-    if (m.role !== "assistant" || (m.rowLayout === undefined && m.liveFileShas === undefined)) continue;
+    const layout = m.rowLayout ?? m.activeRows?.rowLayout;
+    if (m.role !== "assistant" || (layout === undefined && m.liveFileShas === undefined)) continue;
+    // The text and the files the layout indexes: the bubble's own, or its active rows'.
+    const indexed = m.rowLayout !== undefined ? m.text : (m.activeRows?.text ?? m.text);
+    const files = m.rowLayout !== undefined ? m.rowFiles : m.activeRows?.rowFiles;
     bubbles.push({
       messageId: String(m._id),
       groupId: m.displayGroupId ?? String(m._id),
       ...(m.liveFileShas !== undefined ? { parts: m.liveFileShas } : {}),
-      rows: (m.rowLayout ?? []).map((r) => ({
+      rows: (layout ?? []).map((r) => ({
         entryId: r.entryId,
-        text: m.text.slice(r.start, r.end),
+        text: indexed.slice(r.start, r.end),
         files: (r.files ?? []).map((f) => {
-          const sha = m.rowFiles?.find((x) => x.entryId === r.entryId && x.blockIndex === f.blockIndex)?.sha256;
+          const sha = files?.find((x) => x.entryId === r.entryId && x.blockIndex === f.blockIndex)?.sha256;
           return { blockIndex: f.blockIndex, ...(sha !== undefined ? { sha256: sha } : {}) };
         }),
       })),
@@ -1589,6 +1650,9 @@ export const getStreamingText = query({
       // its phase: a label that has to fetch its own number from somewhere else
       // is the shape that goes stale.
       ...(r.phaseRetry !== undefined ? { phaseRetry: r.phaseRetry } : {}),
+      // Queue mode (lib/liveTail.ts): this text is read here, not from the SSE transport,
+      // whose chunks cannot move with the bubble's mark.
+      ...(r.liveTail === true ? { liveTail: true as const } : {}),
       // In-band delivery-recorder fields, present ONLY while a recording is active
       // (appendDelta/setSnapshot stamp them) -> zero added payload otherwise. The
       // frontend reads recTimingId (the timing row's correlator) to stamp t4 and

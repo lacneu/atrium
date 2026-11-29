@@ -293,6 +293,9 @@ type IngestOp =
       messageId: string;
       text: string;
       runId?: string | null;
+      /** Queue mode (OpenClaw ≥ 2026.10.33, convex/lib/liveTail.ts): the stream as the
+       *  gateway sends it. Absent: the cumulative mode. */
+      tail?: boolean;
       recSessionId?: string;
       bridgeRecvAt?: number;
       bridgeSentAt?: number;
@@ -325,6 +328,10 @@ type IngestOp =
       snapshotSource?: string;
       keptSource?: string;
       runId?: string | null;
+      /** Queue mode (see appendDelta): every gateway `replace`, empty included. */
+      tail?: boolean;
+      /** …with the repère the bridge read it with (convex/lib/liveTail.ts `RowsMark`). */
+      rows?: unknown;
       recSessionId?: string;
       bridgeRecvAt?: number;
       bridgeSentAt?: number;
@@ -537,7 +544,9 @@ type IngestOp =
       op: "finalize";
       messageId: string;
       status: "complete" | "error" | "aborted";
-      text: string;
+      /** Absent ONLY with `tail: true` (a queue-mode terminal after a resume whose tail is
+       *  unknown): keep what the bubble shows (stream.finalize, convex/lib/liveTail.ts). */
+      text?: string;
       error: string | null;
       errorKind?: string | null;
       runId?: string | null;
@@ -570,6 +579,14 @@ type IngestOp =
        *  during a rolling deploy, relayed as-is for the mutation to log and honor. */
       clearProviderSession?: boolean | string;
       recoverableSession?: boolean;
+      /** Queue mode (see appendDelta): `text` is the terminal's display queue. */
+      tail?: boolean;
+      /** …the terminal carried `openclawDisplayContent` (something was withdrawn). */
+      retired?: boolean;
+      /** …the terminal's whole `content`, for a conversation without transcript. */
+      complete?: string;
+      /** …the repère the terminal was read with (convex/lib/liveTail.ts `RowsMark`). */
+      rows?: unknown;
     }
   // Session meta mirrored from the gateway's `sessions.describe` (model,
   // reasoning level + enum, verbosity, context-usage counts) so the chat header
@@ -590,6 +607,9 @@ type IngestOp =
       afterMessageId?: string | null;
       /** The settling segment's whole text (authoritative). */
       text?: string;
+      /** Queue mode (see appendDelta): sent with `text: ""`, after the rows read before
+       *  the steered row were applied. */
+      tail?: boolean;
     }
   | {
       op: "appendLateFinal";
@@ -612,7 +632,7 @@ type IngestOp =
       sessionKey?: string | null;
       writeKey: string;
     }
-  | { op: "completeSettledText"; messageId: string; runId: string; text: string }
+  | { op: "completeSettledText"; messageId: string; runId: string; text: string; tail?: unknown; rows?: unknown }
   | {
       op: "recoverLostReply";
       chatId?: string;
@@ -1199,6 +1219,7 @@ export const ingest = httpAction(async (ctx, request) => {
         text: body.text,
         boundInstanceName,
         ...(body.runId !== undefined ? { expectedRunId: body.runId } : {}),
+        ...(body.tail === true ? { tail: true as const } : {}),
         recSessionId: body.recSessionId,
         bridgeRecvAt: body.bridgeRecvAt,
         bridgeSentAt: body.bridgeSentAt,
@@ -1244,6 +1265,8 @@ export const ingest = httpAction(async (ctx, request) => {
           ? { keptSource: body.keptSource.slice(0, 64) }
           : {}),
         ...(body.runId !== undefined ? { expectedRunId: body.runId } : {}),
+        ...(body.tail === true ? { tail: true as const } : {}),
+        ...rowsMarkOf(body.tail === true ? body.rows : undefined),
         recSessionId: body.recSessionId,
         bridgeRecvAt: body.bridgeRecvAt,
         bridgeSentAt: body.bridgeSentAt,
@@ -1865,16 +1888,25 @@ export const ingest = httpAction(async (ctx, request) => {
       return json({ ok: true });
     }
     case "finalize": {
+      // A terminal states its text — except a queue-mode one that keeps what the bubble
+      // shows (`tail: true`, no text). A cumulative bridge never sends it absent.
+      if (!(typeof body.text === "string" || (body.text === undefined && body.tail === true))) {
+        return json({ error: "invalid body" }, 400);
+      }
       const outcome = await ctx.runMutation(internal.stream.finalize, {
         messageId: body.messageId as Id<"messages">,
         status: body.status,
-        text: body.text,
+        ...(typeof body.text === "string" ? { text: body.text } : {}),
         error: body.error ?? undefined,
         errorKind: body.errorKind ?? undefined,
         boundInstanceName,
         ...(body.runId !== undefined ? { expectedRunId: body.runId } : {}),
         ...(body.discardStreamText === true ? { discardStreamText: true } : {}),
         ...(body.dropIfEmpty === true ? { dropIfEmpty: true } : {}),
+        ...(body.tail === true ? { tail: true as const } : {}),
+        ...(body.retired === true ? { retired: true as const } : {}),
+        ...(typeof body.complete === "string" ? { complete: body.complete } : {}),
+        ...rowsMarkOf(body.tail === true ? body.rows : undefined),
         // `body.gatewayPreempted` is deliberately NOT relayed: the current bridge never
         // mints it, and an older bridge still running during a rolling deploy must
         // not trigger the supposition-based re-dispatch either (see preemptRepark.ts).
@@ -1912,7 +1944,7 @@ export const ingest = httpAction(async (ctx, request) => {
           // WHETHER the terminal dropped the session, never WHICH one: the trace answers
           // the operator's question with a boolean and keeps the identifier out of it.
           ...(body.clearProviderSession ? { clearProviderSession: true } : {}),
-          textLen: body.text.length,
+          textLen: body.text?.length ?? 0,
           // Whether an error was surfaced (boolean only — never the error text).
           hasError: body.error != null,
           // Stable failure class (refusal|timeout|rate_limit|context_length) —
@@ -1941,6 +1973,7 @@ export const ingest = httpAction(async (ctx, request) => {
         messageId: body.messageId as Id<"messages">,
         ...(afterId !== null ? { afterMessageId: afterId as Id<"messages"> } : {}),
         ...(typeof body.text === "string" ? { text: body.text } : {}),
+        ...(body.tail === true ? { tail: true as const } : {}),
         boundInstanceName,
       });
       return json({ messageId: next });
@@ -1987,6 +2020,9 @@ export const ingest = httpAction(async (ctx, request) => {
         messageId: body.messageId as Id<"messages">,
         runId: body.runId,
         text: body.text,
+        // Queue mode (codex 0.106.0 pass 9): the text replaces the bubble's own, with its repère.
+        ...(body.tail === true ? { tail: true as const } : {}),
+        ...rowsMarkOf(body.tail === true ? body.rows : undefined),
         boundInstanceName,
       });
       return json({ ok: true, applied });
@@ -2637,4 +2673,23 @@ function lastRunFailureOf(
   if (v.status !== "failed" && v.status !== "timeout") return null;
   if (v.runId.length === 0 || v.runId.length > 256 || v.error.length > 4096) return null;
   return { lastRunFailure: { runId: v.runId, status: v.status, error: v.error } };
+}
+
+/** The repère of a queue-mode write (convex/lib/liveTail.ts `RowsMark`), read from an
+ *  untrusted body: dropped whole unless well formed — a malformed one costs the pairing of
+ *  that write (it then only adds), never the write. Bounded like the wait that keeps it. */
+function rowsMarkOf(raw: unknown): { rows?: { through: number; needed: Array<{ runId: string; seq: number }> } } {
+  if (typeof raw !== "object" || raw === null) return {};
+  const { through, needed } = raw as { through?: unknown; needed?: unknown };
+  if (typeof through !== "number" || !Number.isSafeInteger(through) || through < 0) return {};
+  if (!Array.isArray(needed) || needed.length > 256) return {};
+  const refs: Array<{ runId: string; seq: number }> = [];
+  for (const r of needed) {
+    if (typeof r !== "object" || r === null) return {};
+    const { runId, seq } = r as { runId?: unknown; seq?: unknown };
+    if (typeof runId !== "string" || runId === "" || runId.length > 512) return {};
+    if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) return {};
+    refs.push({ runId, seq });
+  }
+  return { rows: { through, needed: refs.slice(-64) } };
 }

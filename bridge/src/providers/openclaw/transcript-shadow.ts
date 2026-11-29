@@ -49,7 +49,6 @@ import {
   INPUT_RUN_ID_MAX_CHARS,
   capDisplayedRow,
   isDisplayCapped,
-  isGatewayAuthoredAssistantMessage,
   parseHistoryReply,
   rowContentBytes,
   toTranscriptRow,
@@ -272,14 +271,11 @@ export interface TranscriptShadowDeps {
    *  again in its answer while they are over, so a lost answer is replayed by any read. */
   foregroundRunIds?: () => readonly string[];
   /** PROJECTION `on` (phase 3): every USER row read or received — the steer fact the
-   *  live overlay cuts a run's bubble on (CU-20). Never awaited by the reconciler. */
-  onUserRow?: (row: TranscriptRow) => void;
-  /** Every ASSISTANT row RECEIVED live (`session.message`) that names its run and shows
-   *  something a reader sees (visible, not hidden — the rows a bubble's text is made of):
-   *  the fact the live text reads an emptied stream against (normalizer.ts
-   *  `recordedText`). Never a row a read brought back: that one was recorded long before
-   *  the frames being read. Never awaited by the reconciler. */
-  onAssistantRow?: (row: TranscriptRow) => void;
+   *  live overlay cuts a run's bubble on (CU-20). Never awaited by the reconciler.
+   *  `rowsBefore`, for a row RECEIVED (`session.message`): settles once every row received
+   *  before it was posted to Convex (or dropped: the read brings it). A row a read
+   *  brought comes after that read was applied, and carries none. */
+  onUserRow?: (row: TranscriptRow, rowsBefore?: Promise<void>) => void;
   /** PROJECTION `on`: the gateway says it will never run this input (cancelled, or
    *  asked after its ACK and holding no receipt for it). */
   onInputDropped?: (sendId: string) => void;
@@ -333,11 +329,22 @@ export class TranscriptShadow {
   private readWanted: string | null = null;
   private closed = false;
   private pendingTerminals: TerminalObservation[] = [];
+  /** The ordinal of each pending terminal's observation (`pendingTerminals`, same order): a
+   *  read carries only the terminals observed BEFORE it left — one observed while it was in
+   *  flight may come after rows that read does not hold (codex 0.106.0 pass 23), and rides the
+   *  next read (its observation asked for one). */
+  private pendingTerminalOrdinals: number[] = [];
+  private terminalsObserved = 0;
   /** Rows CU-16 admitted from `session.message`, by entry id, waiting for their post —
    *  each with the ordinal of its admission (`liveAdmitted`). */
   private readonly pendingLive = new Map<string, { row: TranscriptRow; at: number }>();
   /** Live rows admitted so far: a read reflects every row admitted before it left. */
   private liveAdmitted = 0;
+  /** How many rows were put in `pendingLive` (never reset), how many of those a post or a
+   *  drop has handled, and who waits for a count to be handled (`liveRowsHandledUpTo`). */
+  private liveRowsReceived = 0;
+  private liveRowsHandled = 0;
+  private liveRowWaiters: Array<{ upTo: number; resolve: () => void }> = [];
   /** The gateway session the live rows were published in (the event's snapshot). */
   private liveSessionId: string | null = null;
   /** Bumped by a session reset: a read issued before it never moves the cursor. */
@@ -468,8 +475,10 @@ export class TranscriptShadow {
       ...(emptyFinal ? { emptyFinal: true as const } : {}),
       at: this.now(),
     });
+    this.pendingTerminalOrdinals.push(++this.terminalsObserved);
     if (this.pendingTerminals.length > MAX_PENDING_TERMINALS) {
       this.pendingTerminals.splice(0, this.pendingTerminals.length - MAX_PENDING_TERMINALS);
+      this.pendingTerminalOrdinals.splice(0, this.pendingTerminalOrdinals.length - MAX_PENDING_TERMINALS);
     }
     if (emptyFinal) void this.recoverTerminal(runId);
     else this.requestRead("terminal");
@@ -485,6 +494,7 @@ export class TranscriptShadow {
   onSessionMessage(payload: Record<string, unknown>): void {
     if (!this.active) return;
     this.stats.sessionMessages++;
+    const receivedBefore = this.liveRowsReceived;
     const foreground = this.deps.foregroundRunId?.() ?? null;
     if (foreground !== null) this.lastForegroundRunId = foreground;
     const admission = admitLiveRow(payload, {
@@ -498,9 +508,11 @@ export class TranscriptShadow {
       if (sessionId !== null && this.liveSessionId !== null && sessionId !== this.liveSessionId) {
         // Rows of two gateway sessions never ride one post.
         this.pendingLive.clear();
+        this.liveRowsHandledUpTo(this.liveRowsReceived);
       }
       if (sessionId !== null) this.liveSessionId = sessionId;
       this.pendingLive.set(admission.row.entryId, { row: admission.row, at: ++this.liveAdmitted });
+      this.liveRowsReceived++;
       this.stats.liveRows++;
       while (this.pendingLive.size > MAX_PENDING_LIVE_ROWS) {
         const oldest = this.pendingLive.keys().next().value as string;
@@ -508,17 +520,8 @@ export class TranscriptShadow {
       }
     }
     const isUser = admission.role === "user";
-    if (isUser && admission.row !== null) this.emitUserRow(admission.row);
-    // Whether or not CU-16 admits the row to the store now: that it was RECORDED is the
-    // event's own fact. Only the model's own message records text of the run's stream: a
-    // row the gateway wrote on the run's behalf (delivery mirror, injected row) carries a
-    // text of its own, and taken for a record it would keep a text the gateway retracts.
-    if (
-      admission.role === "assistant" &&
-      admission.row !== null &&
-      !isGatewayAuthoredAssistantMessage(payload.message)
-    ) {
-      this.emitAssistantRow(admission.row);
+    if (isUser && admission.row !== null) {
+      this.emitUserRow(admission.row, this.liveRowsPosted(receivedBefore));
     }
     if (foreground !== null && admission.hasActiveRun === true && !isUser) {
       // The turn is live: its rows reach the store by the read its terminal triggers.
@@ -542,6 +545,7 @@ export class TranscriptShadow {
       this.epoch++;
       this.cursor = null;
       this.pendingLive.clear();
+      this.liveRowsHandledUpTo(this.liveRowsReceived);
       this.liveSessionId = null;
     }
     if (action.read) this.requestRead(`event:${action.why}`);
@@ -564,6 +568,12 @@ export class TranscriptShadow {
   }
 
   /** Rows carry what they say (text, blocks, display order). */
+  /** A `session.message` row as this reconciler would store it (`toTranscriptRow`, with its
+   *  display rules): what the row ledger (row-ledger.ts) needs Convex to hold. */
+  displayRowOf(payload: Record<string, unknown>): TranscriptRow | null {
+    return toTranscriptRow(payload.message, payload as Parameters<typeof toTranscriptRow>[1], this.displayOpt().display);
+  }
+
   private displayOpt(): { display?: RowDisplay } {
     return this.mode === "on" ? { display: { sessionKey: this.deps.sessionKey } } : {};
   }
@@ -599,19 +609,25 @@ export class TranscriptShadow {
     await this.deps.beforeApply?.();
   }
 
-  private emitUserRow(row: TranscriptRow): void {
-    if (row.sendId === undefined) return;
-    try {
-      this.deps.onUserRow?.(row);
-    } catch {
-      /* the overlay's bookkeeping never fails a read */
-    }
+  /** Settles once the first `upTo` rows received were handled (posted, or dropped), at
+   *  once when they are or when nothing will post them. */
+  private liveRowsPosted(upTo: number): Promise<void> {
+    if (!this.active || this.liveRowsHandled >= upTo) return Promise.resolve();
+    return new Promise((resolve) => this.liveRowWaiters.push({ upTo, resolve }));
   }
 
-  private emitAssistantRow(row: TranscriptRow): void {
-    if (row.runId === undefined || !row.visible || row.hidden) return;
+  private liveRowsHandledUpTo(count: number): void {
+    if (count > this.liveRowsHandled) this.liveRowsHandled = count;
+    const ready = this.liveRowWaiters.filter((w) => w.upTo <= this.liveRowsHandled);
+    if (ready.length === 0) return;
+    this.liveRowWaiters = this.liveRowWaiters.filter((w) => w.upTo > this.liveRowsHandled);
+    for (const w of ready) w.resolve();
+  }
+
+  private emitUserRow(row: TranscriptRow, rowsBefore?: Promise<void>): void {
+    if (row.sendId === undefined) return;
     try {
-      this.deps.onAssistantRow?.(row);
+      this.deps.onUserRow?.(row, rowsBefore);
     } catch {
       /* the overlay's bookkeeping never fails a read */
     }
@@ -621,7 +637,9 @@ export class TranscriptShadow {
   close(): void {
     this.closed = true;
     this.pendingTerminals = [];
+    this.pendingTerminalOrdinals = [];
     this.pendingLive.clear();
+    this.liveRowsHandledUpTo(this.liveRowsReceived);
     this.custody.clear();
     this.detach();
   }
@@ -682,6 +700,8 @@ export class TranscriptShadow {
     if (this.readWanted === null && this.pendingLive.size === 0) return;
     this.inFlight = this.drain().finally(() => {
       this.inFlight = null;
+      // Every row received is posted, or nothing will post it (the reconciler stopped).
+      if (this.pendingLive.size === 0 || !this.active) this.liveRowsHandledUpTo(this.liveRowsReceived);
     });
   }
 
@@ -734,6 +754,7 @@ export class TranscriptShadow {
     try {
       this.stats.reads++;
       let readAt = this.nextReadAt();
+      let terminalMark = this.terminalsObserved;
       let asked = this.inputRunIds;
       // The sends ALREADY acknowledged when this read leaves: only for them can a reply
       // without a receipt mean absence. Taken as a set, never as a time — the read's
@@ -755,10 +776,11 @@ export class TranscriptShadow {
         // A normal cursor discontinuity (logs-chat.ts `ChatHistoryResetResultSchema`):
         // record it, drop the cursor, and take a fresh tail page in the SAME read.
         this.stats.resets++;
-        await this.post(read, readAt, asked, ackedBefore, epoch, liveMark);
+        await this.post(read, readAt, asked, ackedBefore, epoch, liveMark, terminalMark);
         this.cursor = null;
         this.stats.reads++;
         readAt = this.nextReadAt();
+        terminalMark = this.terminalsObserved;
         asked = this.inputRunIds;
         ackedBefore = this.ackedNow();
         // …and the live rows THIS read can reflect: a copy admitted while the reset was
@@ -774,7 +796,7 @@ export class TranscriptShadow {
         }
       }
       read = await this.completeCapped(read);
-      await this.post(read, readAt, asked, ackedBefore, epoch, liveMark);
+      await this.post(read, readAt, asked, ackedBefore, epoch, liveMark, terminalMark);
       this.readsApplied = Math.max(this.readsApplied, seq);
       this.failedReads = 0;
       await this.scanCappedTail(epoch);
@@ -974,9 +996,17 @@ export class TranscriptShadow {
     ackedBefore: ReadonlySet<string>,
     epoch: number,
     liveMark: number,
+    /** The terminals observed before this read left (`terminalsObserved`). */
+    terminalMark: number = Number.MAX_SAFE_INTEGER,
   ): Promise<void> {
-    const terminals = this.pendingTerminals;
-    this.pendingTerminals = [];
+    const carried = this.pendingTerminalOrdinals.filter((n) => n <= terminalMark).length;
+    const terminals = this.pendingTerminals.slice(0, carried);
+    const carriedOrdinals = this.pendingTerminalOrdinals.slice(0, carried);
+    this.pendingTerminals = this.pendingTerminals.slice(carried);
+    this.pendingTerminalOrdinals = this.pendingTerminalOrdinals.slice(carried);
+    // A terminal left for the next read gets one, whatever asked for this one (an empty final's
+    // recovery may stop short of reading: codex 0.106.0 pass 24).
+    if (this.pendingTerminals.length > 0) this.requestRead("terminal");
     const sessionId = read.sessionId ?? this.cursor?.sessionId ?? "";
     // A different gateway session (reset, rotation): its seq restarts, the old cursor
     // means nothing there.
@@ -1028,6 +1058,7 @@ export class TranscriptShadow {
       // The read is lost, not the terminals nor the custody it would have settled: the
       // terminals ride the next apply, and the sends stay asked about.
       this.pendingTerminals = [...terminals, ...this.pendingTerminals].slice(-MAX_PENDING_TERMINALS);
+      this.pendingTerminalOrdinals = [...carriedOrdinals, ...this.pendingTerminalOrdinals].slice(-MAX_PENDING_TERMINALS);
       throw err;
     }
     for (const id of settled) this.custody.delete(id);
@@ -1138,6 +1169,9 @@ export class TranscriptShadow {
     for (const [id] of picked) this.pendingLive.delete(id);
     const all = picked.map(([, p]) => p.row);
     if (all.length === 0) return;
+    // A partial post (`only`) leaves rows received before it pending: only a whole post
+    // settles the count of rows handled (`liveRowsHandledUpTo`, the steer cut's wait).
+    const upTo = only === undefined ? this.liveRowsReceived : null;
     const sessionId = this.liveSessionId ?? this.cursor?.sessionId ?? "";
     // Over one apply's text bounds: the texts go ahead in chunks, the post carries the
     // identities (the same rule as a read's).
@@ -1173,6 +1207,8 @@ export class TranscriptShadow {
           errForLog(err)
         }`,
       );
+    } finally {
+      if (upTo !== null) this.liveRowsHandledUpTo(upTo);
     }
   }
 }

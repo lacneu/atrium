@@ -52,6 +52,7 @@ import type { RosterEntry } from "./models-roster.js";
 import { decodeInboundFrame, protocolDrift } from "./protocol-drift.js";
 import { restartWindows } from "./restart-window.js";
 import { LiveTextBaselines, type LiveTextGap } from "./live-text-baseline.js";
+import { liveTextIsTail } from "./normalizer.js";
 import { chatHistoryParams } from "../../core/rpc-params.js";
 import {
   SecretAnswerRedactor,
@@ -1330,7 +1331,9 @@ export class OpenClawConnection {
         const run = (res.payload as { inFlightRun?: unknown } | undefined)?.inFlightRun;
         if (typeof run !== "object" || run === null) return;
         const { runId, text } = run as { runId?: unknown; text?: unknown };
-        if (runId !== gap.runId || typeof text !== "string" || text === "") return;
+        // An empty tail is the stream's too: everything said so far is recorded.
+        const tail = liveTextIsTail(this.gatewayVersion);
+        if (runId !== gap.runId || typeof text !== "string" || (text === "" && !tail)) return;
         // A real snapshot that arrived meanwhile is newer than this read.
         if (this.liveText.hasChatBaseline(gap.runId)) return;
         // …and a run that ended meanwhile is over: its in-flight text is history, and a
@@ -1346,6 +1349,11 @@ export class OpenClawConnection {
             state: "delta",
             deltaText: "",
             message: { role: "assistant", content: [{ type: "text", text }] },
+            // From 2026.10.33 `inFlightRun.text` is the stream's tail
+            // (src/gateway/chat-inflight-snapshot.ts `projectInFlightRunSnapshot`), and the
+            // Control UI replaces its stream with it (ui/src/pages/chat/chat-history-stream.ts
+            // `replaceChatStream`): the text it relays replaces the bubble's, shorter or not.
+            ...(tail ? { replace: true } : {}),
           },
         };
         // Weighed like any frame: an in-flight text can be large, and several runs'
@@ -1628,7 +1636,12 @@ export class OpenClawConnection {
 /** The runId an EVENT frame belongs to, or null (acks, run-less events). */
 export function eventRunId(frame: GatewayFrame): string | null {
   if (frame.type !== "event") return null;
-  const runId = (frame.payload as { runId?: unknown } | undefined)?.runId;
+  const payload = frame.payload as { runId?: unknown; message?: { __openclaw?: { runId?: unknown } } } | undefined;
+  // A transcript row may carry its run only in its own metadata (a tool row,
+  // `message.__openclaw.runId`): it belongs to that run all the same — forwarded with it from
+  // a participant's socket, its native copy dropped here (codex 0.106.0 pass 5).
+  const runId =
+    payload?.runId ?? (frame.event === "session.message" ? payload?.message?.__openclaw?.runId : undefined);
   return typeof runId === "string" && runId.length > 0 ? runId : null;
 }
 

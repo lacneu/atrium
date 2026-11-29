@@ -274,3 +274,31 @@ describe("a live tool part is written as the gateway sent it (codex review 14)",
     expect(JSON.stringify(parts)).toContain("Bearer abcdef…RTY=");
   });
 });
+
+describe("queue mode (2026.10.33): a reply the gateway retired whole is not silence", () => {
+  it("the terminal's tail is empty but its `content` is the reply: the acknowledgment stays out", async () => {
+    const writer = new CaptureWriter();
+    const manager = new RunManager("chat-1", SK, writer);
+    manager.setGatewayVersionSource(() => "2026.10.33");
+    await manager.beginTurn(1000, RUN);
+    let t = 1010;
+    const said = "Voici la réponse, déjà enregistrée.";
+    for (const f of [
+      ...yieldTool({ message: PRIVATE, acknowledgment: ACK }),
+      {
+        type: "event" as const,
+        event: "chat",
+        payload: {
+          runId: RUN,
+          sessionKey: SK,
+          state: "final",
+          message: { role: "assistant", content: [{ type: "text", text: said }], openclawDisplayContent: [] },
+        },
+      },
+    ]) {
+      await manager.feed(f as never, (t += 10));
+    }
+    await new Promise((r) => setTimeout(r, 0));
+    expect(writer.finals).toEqual([{ status: "complete", text: "" }]);
+  });
+});

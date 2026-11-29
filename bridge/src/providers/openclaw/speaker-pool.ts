@@ -56,6 +56,8 @@ interface Speaker {
   lastUsedAt: number;
   /** A hole the client reported, waiting for the frame that revealed it. */
   pendingGap?: SeqGap;
+  /** Session keys whose transcript rows this socket subscribed (`subscribeRows`). */
+  rowKeys: Set<string>;
 }
 
 /** How long a run's route is kept: well past any single turn. */
@@ -131,7 +133,7 @@ export class SpeakerPool {
     }
     const promise = (async () => {
       const conn = await open();
-      const speaker: Speaker = { conn, routes: new Map(), lastUsedAt: this.clock() };
+      const speaker: Speaker = { conn, routes: new Map(), lastUsedAt: this.clock(), rowKeys: new Set() };
       // NOTED, not acted on at once: the client reports a hole BEFORE it queues the
       // frame that revealed it, and that frame may be a tool frame only this
       // socket receives. The runs are handed back once the reader has delivered it
@@ -165,6 +167,29 @@ export class SpeakerPool {
       return true;
     }
     return false;
+  }
+
+  /**
+   * QUEUE MODE (OpenClaw ≥ 2026.10.33): the transcript rows of `sessionKey` on the speaker
+   * socket, per key (`sessions.messages.subscribe`), once per socket and key. The gateway
+   * publishes a run's recorded row before the `replace` that withdraws its text, on each
+   * connection in its own order; the row carries the run's id, so it is forwarded with the
+   * run's frames (`forward`) and the owner's socket drops its native copy — the owner's row
+   * ledger reads it in the run's order (row-ledger.ts). Best-effort: a refusal leaves those
+   * rows to the owner's socket, as before.
+   */
+  async subscribeRows(speakerConn: OpenClawConnection, sessionKey: string): Promise<void> {
+    for (const speaker of this.speakers.values()) {
+      if (speaker.conn !== speakerConn) continue;
+      if (speaker.rowKeys.has(sessionKey)) return;
+      speaker.rowKeys.add(sessionKey);
+      try {
+        await speakerConn.request("sessions.messages.subscribe", { key: sessionKey }, 10_000);
+      } catch {
+        speaker.rowKeys.delete(sessionKey);
+      }
+      return;
+    }
   }
 
   /** Undo `route` — the send did not start the run (refused, failed). */

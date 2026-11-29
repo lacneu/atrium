@@ -65,6 +65,40 @@ import { maybeScheduleTurnRetry } from "./turnRetry";
 import { regroupIfLaunchWaits, scheduleRegroup } from "./displayGroups";
 import { deletedRunSegment, MAX_RUN_ID_CHARS, purgeRowTextsOfMessage, transcriptStoredText } from "./lib/transcriptProjection";
 import { bubbleInScope, liveBubbleFor, reopenTranscriptRun, settledProjectedBubble } from "./lib/projectedRuns";
+import {
+  ALL_ROWS_SHOWN,
+  composeQueueText,
+  wholeQueueText,
+  composeQueueTextFull,
+  newRunRowsCache,
+  settledQueueFields,
+  dueRows,
+  extendsShown,
+  holdsOfMessage,
+  holdsOfRow,
+  levelsOf,
+  materializeQueueText,
+  editSettledOwnText,
+  settledWaitWithinBound,
+  messageHoldPatch,
+  NO_HOLD,
+  QUEUE_FIELDS_CLEARED,
+  queueLeadOf,
+  releaseHoldOnDueRows,
+  newRowsReadBudget,
+  rowHoldPatch,
+  rowsSpeak,
+  stepTail,
+  stepTerminal,
+  MAX_ROWS_NEEDED,
+  MAX_WAIT_TEXTS_BYTES,
+  MAX_SETTLED_TEXTS_BYTES,
+  QUEUE_MAX_TEXT_BYTES,
+  type RowsMark,
+  withoutLead,
+  type Holds,
+  type TailStep,
+} from "./lib/liveTail";
 import { FILE_JOB_MAX_DEFER_MS, UPLOAD_MARKER_MAX_MS } from "./lib/fileJobs";
 import { isExplicitTerminal, utf8Bytes } from "./lib/bubbleProjection";
 import { maybeReparkPreemptedTurn } from "./preemptRepark";
@@ -799,6 +833,83 @@ async function streamingRow(ctx: MutationCtx, messageId: Id<"messages">) {
     .withIndex("by_message", (q) => q.eq("messageId", messageId))
     .first();
 }
+
+/**
+ * The QUEUE MODE a stream write puts its live row in (lib/liveTail.ts): `tail` enters it,
+ * its absence on a row in it leaves it — a bridge that rolled back writes the cumulative
+ * text again, so the hold becomes the text and the mark goes. A write without `tail` on a
+ * row never in it reads nothing and patches nothing. `text`: the text the write builds on.
+ */
+async function tailTransition(
+  ctx: MutationCtx,
+  row: Doc<"streamingText">,
+  tail: true | undefined,
+  /** What this write's text weighs (a delta: with the text it extends). */
+  incomingBytes: number,
+): Promise<{ text: string; holds: Holds; patch: Partial<Doc<"streamingText">>; queue: boolean }> {
+  // The queue mode left for good: every write is a cumulative one (lib/liveTail.ts).
+  if (row.liveTailOff === true) return { text: row.text, holds: NO_HOLD, patch: {}, queue: false };
+  if (
+    tail === true &&
+    (incomingBytes > QUEUE_MAX_TEXT_BYTES ||
+      utf8Bytes(row.text) > QUEUE_MAX_TEXT_BYTES ||
+      utf8Bytes(row.pendingText ?? "") > QUEUE_MAX_TEXT_BYTES)
+  ) {
+    // A text over the bound leaves the queue mode: its wait becomes the text, its rows show
+    // as the cumulative mode shows them (QUEUE_MAX_TEXT_BYTES).
+    await ctx.db.patch(row.messageId, { ...QUEUE_FIELDS_CLEARED, liveTailOff: true });
+    return {
+      text: row.pendingText ?? row.text,
+      holds: NO_HOLD,
+      patch: { liveTail: undefined, liveTailOff: true, ...rowHoldPatch(NO_HOLD) },
+      queue: false,
+    };
+  }
+  if (tail === true) {
+    if (row.liveTail === true) return { text: row.text, holds: holdsOfRow(row), patch: {}, queue: true };
+    // Entering: a merge's parent reply seeded at the head of the live row is the bubble's
+    // LEAD, shown before its rows — out of the live text from now on (lib/liveTail.ts).
+    const message = await ctx.db.get(row.messageId);
+    await ctx.db.patch(row.messageId, { liveTail: true });
+    return {
+      text: withoutLead(row.text, message === null ? "" : queueLeadOf(message)),
+      holds: NO_HOLD,
+      // A cumulative refusal kept before (`refusedText`) is read by a cumulative terminal only,
+      // and a queue row keeps no third text beside its two (codex 0.106.0 pass 8).
+      patch: { liveTail: true, refusedText: undefined },
+      queue: true,
+    };
+  }
+  if (row.liveTail !== true) return { text: row.text, holds: NO_HOLD, patch: {}, queue: false };
+  await ctx.db.patch(row.messageId, QUEUE_FIELDS_CLEARED);
+  return { text: row.pendingText ?? row.text, holds: NO_HOLD, patch: { liveTail: undefined, ...rowHoldPatch(NO_HOLD) }, queue: false };
+}
+
+/** The mark past every recording row the bubble's run has stored (a resumed bubble). */
+async function lastDue(ctx: MutationCtx, m: Doc<"messages">): Promise<{ mark?: number }> {
+  const last = (await dueRows(ctx, m, Number.POSITIVE_INFINITY)).rows.at(-1);
+  return last !== undefined ? { mark: last.seq } : {};
+}
+
+/** A settled bubble the queue mode still composes (lib/liveTail.ts): its own text is kept
+ *  apart (`liveTailText`) from its materialized `text`. Decided by the MODE, never by
+ *  comparing the two texts — with no row shown yet they are legitimately equal. */
+const inQueueMode = (m: Doc<"messages">): boolean => m.liveTail === true && m.rowLayout === undefined;
+/** …its own text: the queue bubble's kept one, every other bubble's `text`. */
+const queueOwnText = (m: Doc<"messages">): string => (inQueueMode(m) ? (m.liveTailText ?? m.text) : m.text);
+
+/** The stream write's `tail` argument (OpenClaw ≥ 2026.10.33: the bridge writes the live
+ *  stream as the gateway sends it — lib/liveTail.ts). Absent: the cumulative mode. */
+const tailArg = { tail: v.optional(v.literal(true)) };
+/** …and the REPÈRE the bridge read a `replace` or a terminal with (lib/liveTail.ts `RowsMark`):
+ *  what the bubble may show with this text. Absent: a write that only adds. */
+const rowsArg = {
+  rows: v.optional(
+    v.object({ through: v.number(), needed: v.array(v.object({ runId: v.string(), seq: v.number() })) }),
+  ),
+};
+/** A repère as the wait keeps it: its most recent rows only (lib/liveTail.ts MAX_ROWS_NEEDED). */
+const boundedMark = (rows: RowsMark): RowsMark => ({ through: rows.through, needed: rows.needed.slice(-MAX_ROWS_NEEDED) });
 
 // Separator between the parent's own reply and the announced sub-agent result
 // when the two merge into one bubble.
@@ -1569,7 +1680,9 @@ export const linkRunBubble = internalMutation({
         m.turnSessionKey === message.turnSessionKey,
     );
     const first = cursor === undefined;
-    if (first && !segments.some((m) => m._id === messageId)) segments.push(message);
+    // ONE segment a page (LINK_PAGE_SEGMENTS): the bubble the statement came on is linked by its
+    // own page, never added to another — two segments in one mutation passed a transaction's
+    // reads (codex 0.106.0 pass 38).
     // All or nothing, decided before any write: a segment that names another execution
     // run, or whose rows already made a bubble of their own, refuses the whole link.
     for (const m of segments) {
@@ -1580,24 +1693,34 @@ export const linkRunBubble = internalMutation({
       const shown = await liveBubbleFor(ctx, m.chatId, runId, segmentOf(m));
       if (shown !== null && shown !== m._id) return refused;
     }
+    // One read budget for every segment's release and composition (codex 0.106.0 pass 6).
+    const rowsBudget = newRowsReadBudget();
     for (const m of segments) {
       if (m.transcriptRunId === runId) continue;
       await ctx.db.patch(m._id, { transcriptRunId: runId });
+      // E6 (lib/liveTail.ts): the rows it now names may be the ones its hold waits for.
+      if (m.liveTail === true) await releaseHoldOnDueRows(ctx, m._id, rowsBudget);
     }
     // The execution run's record names its EARLIEST bubble: the first segment's, or — a
     // run cut before it showed anything, whose bubble was born at a later segment — that
     // one. Every later segment is found through it (`liveBubbleFor`); a record naming a
     // later segment never stands for the first. The first page holds it (segment order).
     if (first) {
-      const earliest = segments.reduce((a, b) => (segmentOf(b) < segmentOf(a) ? b : a));
+      // A first page whose segment belongs elsewhere (another instance, another session):
+      // the bubble the statement came on stands for the run.
+      const earliest = segments.length > 0 ? segments.reduce((a, b) => (segmentOf(b) < segmentOf(a) ? b : a)) : message;
       await recordRotatedRunBubble(ctx, earliest.chatId, runId, earliest._id);
     }
     return page.isDone ? { linked: true } : { linked: true, continueCursor: page.continueCursor };
   },
 });
 
-/** Bubbles of one client run a late link reaches per call (its steer segments). */
-const LINK_PAGE_SEGMENTS = 32;
+/** Bubbles of one client run a late link reaches per call (its steer segments). ONE: a
+ *  segment is a whole document (up to 1 MiB) read several times — its own lookups, its
+ *  release, its composition — beside its rows' reads (lib/liveTail.ts, up to 6 MiB), and
+ *  every read of one transaction counts within 16 MiB (codex 0.106.0 pass 7). The rest
+ *  follows by the cursor (bridge convex-writer.ts `MAX_LINK_PAGES`). */
+const LINK_PAGE_SEGMENTS = 1;
 
 const segmentOf = (m: { runSegment?: number }): number =>
   m.runSegment !== undefined && m.runSegment > 0 ? m.runSegment : 0;
@@ -1791,7 +1914,10 @@ async function answeredSince(
   /** Reads the parts — called ONLY when the text did not answer (0.96.0's short-circuit). */
   loadParts: () => Promise<ReadonlyArray<Doc<"messageParts">>>,
 ): Promise<boolean> {
-  if (message.text.slice(at).trim() !== "") return true;
+  // A settled queue bubble's stored text may be a copy cut to fit (lib/liveTail.ts): its WHOLE
+  // answer decides, or a retry reopens an answered batch (codex 0.106.0 pass 40).
+  const text = message.liveTail === true ? await wholeQueueText(ctx, message, newRowsReadBudget()) : message.text;
+  if (text.slice(at).trim() !== "") return true;
   for (const row of await loadParts()) {
     if (row.announceRun === undefined || !sameDeliveryGeneration(row.announceRun, runId)) continue;
     const part = row.part;
@@ -2153,7 +2279,13 @@ async function reopenParentForAnnounce(
   // Every gate passed: this wave reopens the bubble, in this transaction. (The
   // reopen below reads nothing the retraction changes: `text` is the prefix.)
   if (retracting) await retractPrematureSilenceVerdict(ctx, parent);
-  const prefix = resuming ? (parent.announcePrefix ?? "") : parent.text;
+  // A settled queue bubble's stored text may be a cut copy: the prefix is its whole answer
+  // (codex 0.106.0 pass 40).
+  const prefix = resuming
+    ? (parent.announcePrefix ?? "")
+    : parent.liveTail === true
+      ? await wholeQueueText(ctx, parent, newRowsReadBudget())
+      : parent.text;
   // Where the continuation's own text will begin in the stored text: the seed
   // below is `prefix + ANNOUNCE_SEP`, or nothing when the turn said nothing.
   const seedLength = prefix !== "" ? prefix.length + ANNOUNCE_SEP.length : 0;
@@ -2212,6 +2344,10 @@ async function reopenParentForAnnounce(
     // ALWAYS parked (even empty, e.g. a media-only parent): its presence is
     // the "reopened by the merge" marker the idempotent-retry path checks.
     announcePrefix: prefix,
+    // A queue bubble's state was its previous run's: the prefix (its stored text, rows
+    // included — lib/liveTail.ts `materializeQueueText`) is its lead now, and the next
+    // `tail` write enters the mode again for the delivery's own rows.
+    ...(parent.liveTail === true ? QUEUE_FIELDS_CLEARED : {}),
     // Stamped ONCE: what this bubble WAS before the first delivery took its
     // runId. Preserved on every later merge.
     //
@@ -2587,6 +2723,7 @@ export const appendDelta = internalMutation({
     // Generation guard (see finalize): a late/retried delta from a run that
     // no longer owns this message drops silently.
     expectedRunId: v.optional(v.union(v.string(), v.null())),
+    ...tailArg,
     ...boundArg,
   },
   handler: async (
@@ -2600,6 +2737,7 @@ export const appendDelta = internalMutation({
       bridgeSkew,
       sizeBytes,
       expectedRunId,
+      tail,
       boundInstanceName,
     },
   ) => {
@@ -2656,7 +2794,8 @@ export const appendDelta = internalMutation({
       seq = 1; // 1-based: a fresh SSE cursor of 0 reads from the first chunk (seq > 0)
       const prefix =
         message.liveText ??
-        (message.announcePrefix !== undefined && message.announcePrefix !== ""
+        // Queue mode: the merge's parent reply is the bubble's lead, never in its live text.
+        (tail !== true && message.announcePrefix !== undefined && message.announcePrefix !== ""
           ? message.announcePrefix + ANNOUNCE_SEP
           : "");
       const full = prefix + text;
@@ -2671,13 +2810,35 @@ export const appendDelta = internalMutation({
         text: full,
         updatedAt: now,
         chunkSeq: 2,
+        ...(tail === true ? { liveTail: true as const } : {}),
       });
+      if (tail === true && message.liveTail !== true) await ctx.db.patch(messageId, { liveTail: true });
       chatId = message.chatId;
       chunkKind = prefix === "" ? "append" : "replace";
       chunkText = prefix === "" ? text : full;
     } else {
+      let mode = await tailTransition(ctx, row, tail, utf8Bytes((row.pendingText ?? row.text) + text));
+      // A wait whose two texts would pass one document's bound with this delta: shown now,
+      // with the mark it waited with (lib/liveTail.ts MAX_WAIT_TEXTS_BYTES, codex 0.106.0
+      // pass 4) — a text may show twice for a moment, never a write refused.
+      if (mode.holds.pending !== undefined && utf8Bytes(mode.text) + utf8Bytes(mode.holds.pending + text) > MAX_WAIT_TEXTS_BYTES) {
+        const bubble = await ctx.db.get(messageId);
+        await ctx.db.patch(messageId, { liveRowsSeq: Math.max(bubble?.liveRowsSeq ?? 0, mode.holds.through ?? 0) });
+        mode = { text: mode.holds.pending, holds: NO_HOLD, patch: { ...mode.patch, ...rowHoldPatch(NO_HOLD) }, queue: mode.queue };
+      }
+      if (mode.holds.pending !== undefined) {
+        // E3 behind a hold (lib/liveTail.ts): the delta joins the newest held text — nothing
+        // shown moves, so no SSE chunk either; the heartbeat still does.
+        await ctx.db.patch(row._id, {
+          pendingText: mode.holds.pending + text,
+          updatedAt: now,
+          ...clearsRetryPhase(row),
+          ...(await stampLiveActivity(ctx, row, now, phaseAfterText(row))),
+        });
+        return;
+      }
       seq = row.chunkSeq ?? 1;
-      const full = row.text + text;
+      const full = mode.text + text;
       await ctx.db.patch(row._id, {
         text: full,
         updatedAt: now,
@@ -2685,10 +2846,11 @@ export const appendDelta = internalMutation({
         ...clearsRetryPhase(row),
         // Throttled last-activity stamp (live-turn difficulty, rule 3).
         ...(await stampLiveActivity(ctx, row, now, phaseAfterText(row))),
+        ...mode.patch,
       });
       streamRowId = row._id;
       chatId = row.chatId;
-      const firstWithPrefix = row.chunkSeq === undefined && row.text !== "";
+      const firstWithPrefix = (row.chunkSeq === undefined && mode.text !== "") || mode.text !== row.text;
       chunkKind = firstWithPrefix ? "replace" : "append";
       chunkText = firstWithPrefix ? full : text;
     }
@@ -2757,6 +2919,10 @@ export const setSnapshot = internalMutation({
     // to the closed vocabulary before it is stored or traced.
     snapshotSource: v.optional(v.string()),
     keptSource: v.optional(v.string()),
+    // Queue mode (lib/liveTail.ts): every gateway `replace` comes as one, empty included,
+    // with the repère the bridge read it with.
+    ...tailArg,
+    ...rowsArg,
     ...boundArg,
   },
   handler: async (
@@ -2773,6 +2939,8 @@ export const setSnapshot = internalMutation({
       replace,
       snapshotSource,
       keptSource,
+      tail,
+      rows,
       boundInstanceName,
     },
   ) => {
@@ -2796,8 +2964,10 @@ export const setSnapshot = internalMutation({
     ) {
       return { applied: false as const };
     }
-    const text =
-      message.announcePrefix !== undefined && message.announcePrefix !== ""
+    // Queue mode: the merge's parent reply is the bubble's lead, shown before its rows —
+    // never composed into its live text (lib/liveTail.ts `queueLeadOf`).
+    let text =
+      tail !== true && message.announcePrefix !== undefined && message.announcePrefix !== ""
         ? message.announcePrefix + ANNOUNCE_SEP + rawText
         : rawText;
     let streamRowId: Id<"streamingText">;
@@ -2819,15 +2989,20 @@ export const setSnapshot = internalMutation({
         text,
         updatedAt: now,
         chunkSeq: 2,
+        ...(tail === true ? { liveTail: true as const } : {}),
       });
+      if (tail === true && message.liveTail !== true) await ctx.db.patch(messageId, { liveTail: true });
       chatId = message.chatId;
     } else {
+      const mode = await tailTransition(ctx, row, tail, utf8Bytes(text));
+      // What this snapshot is compared with: the newest text — a hold's, when there is one.
+      const base = mode.holds.pending ?? mode.text;
       // ANTI-REGRESSION (G-14): refuse a snapshot that would SHORTEN the text
       // already displayed, unless the shrink is declared. Without this, any
       // stale/out-of-order snapshot silently truncated a reply the user had
       // already read, and nothing recorded it.
-      if (replace !== true && text.length < (row.text ?? "").length) {
-        const oldLen = (row.text ?? "").length;
+      if (replace !== true && text.length < base.length) {
+        const oldLen = base.length;
         const source = normalizeSnapshotSource(snapshotSource);
         const kept = normalizeSnapshotSource(keptSource);
         const { state, first } = nextRegressionState(row.snapshotRegression, {
@@ -2856,8 +3031,13 @@ export const setSnapshot = internalMutation({
         // REMEMBER the refusal: this exact text usually comes back as the turn's
         // final, and finalize is where the kept reply is decided (codex P1).
         await ctx.db.patch(row._id, {
-          refusedText: text,
+          // Read by a cumulative terminal only (finalize `finalRepeatsRefused`): a queue row
+          // keeps no third text beside its two (codex 0.106.0 pass 7 — one document's bound).
+          ...(mode.queue ? {} : { refusedText: text }),
           snapshotRegression: state,
+          ...mode.patch,
+          // Leaving the queue mode applies the hold even when this write is refused.
+          ...(mode.text !== row.text ? { text: mode.text } : {}),
         });
         // The caller MUST know: the bridge mirrors `liveText` locally to send
         // suffix-only deltas, and a refused write it believed applied would
@@ -2865,6 +3045,37 @@ export const setSnapshot = internalMutation({
         // divergence — same lesson as addPart's `accepted:false`).
         return { applied: false as const };
       }
+      // Queue mode: E1 (paired with its due row), E2 (held), E3 (shown) — lib/liveTail.ts.
+      // A bubble that streamed in the cumulative mode and enters the queue mode on a
+      // `replace` that withdraws (the bridge resumed it: `chat.history`'s in-flight text is
+      // the queue, src/gateway/chat-inflight-snapshot.ts:19-37 at v2026.10.33): every row
+      // already stored is out of the stream — all shown, the queue after them.
+      // …without a repère only: one says which rows to wait for (codex 0.106.0 pass 1).
+      const resumed =
+        mode.queue &&
+        rows === undefined &&
+        row.liveTail !== true &&
+        mode.text !== "" &&
+        replace === true &&
+        !extendsShown(mode.text, text);
+      const step: TailStep = resumed
+        ? { text, holds: NO_HOLD, ...(await lastDue(ctx, message)) }
+        : mode.queue
+          ? await stepTail(ctx, message, mode.text, mode.holds, text, rows === undefined ? undefined : boundedMark(rows), replace === true)
+          : { text, holds: NO_HOLD };
+      if (step.holds.pending !== undefined) {
+        // Held: nothing shown moves (no SSE chunk); the heartbeat still does.
+        await ctx.db.patch(row._id, {
+          ...rowHoldPatch(step.holds),
+          ...(mode.text !== row.text ? { text: mode.text } : {}),
+          updatedAt: now,
+          ...clearsRetryPhase(row),
+          ...(await stampLiveActivity(ctx, row, now, phaseAfterText(row))),
+          ...mode.patch,
+        });
+        return { applied: true as const };
+      }
+      text = step.text;
       seq = row.chunkSeq ?? 1;
       await ctx.db.patch(row._id, {
         text,
@@ -2872,7 +3083,11 @@ export const setSnapshot = internalMutation({
         chunkSeq: seq + 1,
         ...clearsRetryPhase(row),
         ...(await stampLiveActivity(ctx, row, now, phaseAfterText(row))),
+        ...mode.patch,
+        ...(mode.holds.pending !== undefined ? rowHoldPatch(NO_HOLD) : {}),
       });
+      // …and the mark with the text, in this transaction (E1).
+      if (step.mark !== undefined) await ctx.db.patch(messageId, { liveRowsSeq: step.mark });
       streamRowId = row._id;
       chatId = row.chatId;
     }
@@ -4330,6 +4545,18 @@ export const finalizeArgs = {
      *  or a Stop keeps its card. The bubble is still created at the ACK until phase 4
      *  makes bubbles from the runs themselves; this removes the empty one. */
     dropIfEmpty: v.optional(v.boolean()),
+    /** QUEUE MODE (lib/liveTail.ts, event E8): `text` is the terminal's display queue — what
+     *  the gateway has not recorded (`openclawDisplayContent` when present, else `content`,
+     *  src/gateway/server-chat.ts:846-856 at v2026.10.33). */
+    ...tailArg,
+    /** …the terminal carried `openclawDisplayContent`: something was withdrawn, so its row
+     *  may still be on its way and the queue waits for it. */
+    retired: v.optional(v.literal(true)),
+    /** …the terminal's whole `content`: the reply of a conversation that never stored a
+     *  transcript (no row will ever complete the queue). */
+    complete: v.optional(v.string()),
+    /** …the repère the terminal was read with (lib/liveTail.ts `RowsMark`). */
+    ...rowsArg,
     ...boundArg,
   };
 
@@ -4352,6 +4579,10 @@ export async function finalizeMessageCore(
     recoverableSession,
     finalizeCause,
     dropIfEmpty,
+    tail,
+    retired,
+    complete,
+    rows,
   }: FinalizeArgs,
 ): Promise<{ transitioned: boolean }> {
   // The gateway's own sentence is stored on the message and served to the browser
@@ -4563,6 +4794,74 @@ export async function finalizeMessageCore(
     ? "" // sentinel noise — never resurrect it as the reply (codex P2)
     : (stRow?.text ?? message.liveText ?? message.text);
   const prefix = message.announcePrefix ?? "";
+  // QUEUE MODE (lib/liveTail.ts, E8): what the terminal leaves on the bubble — the text,
+  // the hold it keeps for a row still on its way, the mark when it moved. `leaveTail`: the
+  // bubble goes back to the cumulative mode, its text being the whole reply.
+  let tailEnd: TailStep | null = null;
+  // The run's rows, read once for this terminal's readers (lib/liveTail.ts `RunRowsCache`):
+  // it writes no row (codex 0.106.0 pass 32).
+  const runRows = newRunRowsCache();
+  let leaveTail = false;
+  // A bubble that LEFT the queue mode (QUEUE_MAX_TEXT_BYTES) ends as a cumulative one.
+  if ((tail === true || message.liveTail === true) && message.liveTailOff !== true && stRow?.liveTailOff !== true) {
+    // A live row already in queue mode had its lead taken off when it entered it: its text is
+    // the bubble's own, whatever it begins with (codex 0.106.0 pass 6 — Stop).
+    const liveOwn = stRow?.text ?? message.liveText ?? message.text;
+    const shownNow = stRow?.liveTail === true ? liveOwn : withoutLead(liveOwn, prefix);
+    const held = stRow !== null ? holdsOfRow(stRow) : holdsOfMessage(message);
+    const keep: TailStep = { text: shownNow, holds: held };
+    // The merge's parent reply is the lead (`queueLead`, composed first): never in the queue.
+    const queue = (q: string) => q;
+    if (tail !== true) {
+      // Not the bridge's queue terminal: the projection settling the run from its rows, or
+      // a bridge that rolled back. A whole text replaces the queue state; none keeps it.
+      if (text !== undefined && text !== "") leaveTail = true;
+      else tailEnd = keep;
+    } else if (!transcriptStoredText(await ctx.db.get(message.chatId))) {
+      // No transcript ever stored here: no row will complete the queue — the whole reply.
+      leaveTail = true;
+      if (complete !== undefined && complete !== "") text = complete;
+    } else if (text === undefined || (status === "error" && text === "" && retired !== true)) {
+      // An error the gateway gave no displayable message for: the text shown stays
+      // (src/gateway/server-chat.ts:897-905 at v2026.10.33), with the error. One that
+      // RETIRED the run states its queue, the empty one included, with its repère (codex
+      // 0.106.0 pass 12): the rows it recorded show.
+      tailEnd = keep;
+    } else {
+      // Without `retired`: the visible stream as it is — a final without message carries
+      // the live text, materialized as the Control UI does (ui/src/pages/chat/
+      // chat-gateway.ts:458-468 at v2026.10.33); a level still waiting keeps it as its
+      // newest text. With `retired`: the queue holds no recorded text (lib/liveTail.ts).
+      void retired;
+      tailEnd = await stepTerminal(ctx, message, shownNow, held, queue(text), rows === undefined ? undefined : boundedMark(rows), runRows);
+    }
+  }
+  // …and the stored text a settled queue bubble keeps: its shown rows, then its own text
+  // (lib/liveTail.ts `materializeQueueText`) — what an export, a fork or a search reads.
+  // …what the settled document holds besides its two texts: its lead — ONE copy, `queueLead`
+  // or the `announcePrefix` an error keeps (codex 0.106.0 pass 4) — and its wait's text.
+  // A wait the settled document cannot keep beside its lead and its text is applied now:
+  // the next text is shown at once, as a live wait past its bound (codex 0.106.0 pass 7).
+  if (tailEnd !== null) tailEnd = settledWaitWithinBound(tailEnd, prefix, message.liveRowsSeq);
+  const settledBesides = tailEnd === null ? 0 : utf8Bytes(prefix) + utf8Bytes(tailEnd.holds.pending ?? "");
+  // Whether the bubble's rows speak, read ONCE per finalize: each read scans the run's rows'
+  // metadata, and two of them beside the composition passed one transaction's reads (codex
+  // 0.106.0 pass 31).
+  let rowsSpeakMemo: boolean | undefined;
+  const rowsSpeakOnce = async (): Promise<boolean> => (rowsSpeakMemo ??= await rowsSpeak(ctx, message, runRows));
+  const tailComposedFull =
+    tailEnd === null
+      ? null
+      : await composeQueueTextFull(
+          ctx,
+          { ...message, liveTail: true, ...(tailEnd.mark !== undefined ? { liveRowsSeq: tailEnd.mark } : {}) },
+          tailEnd.text,
+          undefined,
+          undefined,
+          runRows,
+        );
+  const tailComposed = tailComposedFull?.text ?? null;
+  const tailComplete = tailComposedFull?.complete ?? true;
   // Announce merge: the run's final frame carries ONLY the announce text —
   // recompose behind the parked parent reply. The FALLBACK path (no final
   // text: a preempted or swept merge) must honor the parked prefix too: the
@@ -4603,7 +4902,9 @@ export async function finalizeMessageCore(
   const finalCutsDisplayed =
     finalText.length < streamedText.length &&
     streamedText.startsWith(finalText);
+  if (tailComposed !== null && tailEnd !== null) finalText = settledQueueFields(tailComposed, tailEnd.text, settledBesides, tailComplete).text;
   if (
+    tailEnd === null &&
     status === "complete" &&
     !discardStreamText &&
     streamedText !== "" &&
@@ -4640,6 +4941,8 @@ export async function finalizeMessageCore(
     // text here (see `streamedText`), so a delivery that added nothing to a
     // reply the reader can read is never named a failure.
     finalText.trim() === "" &&
+    // A queue bubble's rows are its reply (lib/liveTail.ts).
+    (tailEnd === null || !(await rowsSpeakOnce())) &&
     // A delivery's OWN bubble is born at its first visible content and rewritten from its
     // rows — a run with nothing to show has no bubble, one with only tool cards keeps them:
     // the verdict does not apply to it (design §7.4). It applies to the replay of a bubble
@@ -4687,6 +4990,8 @@ export async function finalizeMessageCore(
     dropIfEmpty === true &&
     finalStatus === "complete" &&
     finalText.trim() === "" &&
+    // A queue bubble is not empty while it holds a text or its rows speak (lib/liveTail.ts).
+    (tailEnd === null || (levelsOf(tailEnd.holds) === 0 && !(await rowsSpeakOnce()))) &&
     (await ctx.db
       .query("messageParts")
       .withIndex("by_message", (q) => q.eq("messageId", messageId))
@@ -4766,6 +5071,21 @@ export async function finalizeMessageCore(
     ...(closeInferred ? { closeInferred: true } : {}),
     status: finalStatus,
     text: finalText,
+    ...(tailEnd !== null
+      ? {
+          liveTail: true as const,
+          ...(tailEnd.mark !== undefined ? { liveRowsSeq: tailEnd.mark } : {}),
+          ...messageHoldPatch(tailEnd.holds),
+          ...(() => {
+            const f = settledQueueFields(tailComposed ?? tailEnd.text, tailEnd.text, settledBesides, tailComplete);
+            return { liveTailText: f.liveTailText, queueTextCut: f.queueTextCut };
+          })(),
+          // The lead outlives the `announcePrefix` this terminal consumes; an error keeps that
+          // `announcePrefix` (below), which is the lead then — never a second copy of it.
+          ...(prefix !== "" && finalStatus !== "error" ? { queueLead: prefix } : {}),
+        }
+      : {}),
+    ...(leaveTail ? QUEUE_FIELDS_CLEARED : {}),
     ...(deliveredNothing ? { error: DELIVERED_NOTHING_TEXT } : {}),
     // Consumed on success/abort; PRESERVED on error — a rebroadcast may
     // RESUME the merge and needs the pre-merge prefix (parent.text is by
@@ -6428,10 +6748,14 @@ export const splitSegment = internalMutation({
      *  finalize's: a stream write lost or doubled before the cut never decides what the
      *  segment says (codex pass 5). Absent (older bridge): the streamed text. */
     text: v.optional(v.string()),
+    /** Queue mode (E7, lib/liveTail.ts): the settling segment has nothing of its own beyond
+     *  its rows — the stream's text moves to the new segment, a hold applied first (every
+     *  row before the steer is applied before the bridge cuts). `text` is ignored. */
+    ...tailArg,
     ...boundArg,
   },
   returns: v.union(v.id("messages"), v.null()),
-  handler: async (ctx, { messageId, afterMessageId, text, boundInstanceName }) => {
+  handler: async (ctx, { messageId, afterMessageId, text, tail, boundInstanceName }) => {
     const message = await ctx.db.get(messageId);
     if (message === null || message.role !== "assistant") return null;
     if (message.status !== "streaming") {
@@ -6464,9 +6788,35 @@ export const splitSegment = internalMutation({
     // settled exactly as finalize recomposes it — the parent's reply first (codex
     // pass 6: replacing the text with the delivery segment alone erased it).
     const prefix = message.announcePrefix ?? "";
+    // Queue mode: the stream as it stands, its hold applied — a hold no row claimed by now
+    // is the gateway's own rewrite (the rows before the steer are all in).
+    // …unless the closed segment LEFT the queue mode (QUEUE_MAX_TEXT_BYTES): it settles as a
+    // cumulative one; the next segment opens in the queue mode again.
+    const queue = tail === true && message.liveTailOff !== true && stRow?.liveTailOff !== true;
+    const carried = queue ? (stRow?.pendingText ?? stRow?.text ?? "") : "";
+    // The closed segment's stored text: its rows (all of its segment), then its own.
+    const closedFull = queue
+      ? await composeQueueTextFull(ctx, { ...message, liveTail: true, liveRowsSeq: ALL_ROWS_SHOWN }, "")
+      : { text: "", complete: true };
+    const closedText = closedFull.text;
+    // The parent's reply seeded at the head of the live row is taken off only while the row
+    // still holds it — a row already in queue mode had its lead taken off when it entered it,
+    // and its own text may begin like the lead (codex 0.106.0 pass 5).
+    const carriedOwn =
+      prefix !== "" && stRow?.liveTail !== true && carried.startsWith(prefix + ANNOUNCE_SEP)
+        ? carried.slice(prefix.length + ANNOUNCE_SEP.length)
+        : carried;
+    if (!queue && message.liveTail === true) {
+      // A cut written without `tail` (a bridge that rolled back): the cumulative mode.
+      await ctx.db.patch(messageId, QUEUE_FIELDS_CLEARED);
+    }
     const streamed = stRow?.text ?? message.liveText ?? message.text;
-    const settledText =
-      text !== undefined
+    // Queue mode: the closed segment's composition holds its lead, and the lead is kept beside
+    // it (`queueLead`) — both in one document's bound (codex 0.106.0 pass 5).
+    const closedFields = queue ? settledQueueFields(closedText, "", utf8Bytes(prefix), closedFull.complete) : null;
+    const settledText = closedFields !== null
+      ? closedFields.text
+      : text !== undefined
         ? prefix !== ""
           ? prefix + ANNOUNCE_SEP + text.slice(0, SEGMENT_TEXT_MAX_CHARS)
           : text.slice(0, SEGMENT_TEXT_MAX_CHARS)
@@ -6486,6 +6836,17 @@ export const splitSegment = internalMutation({
       finalizeCause: "steer_segment",
       updatedAt: now,
       ...(message.finalizedAt === undefined ? { finalizedAt: now } : {}),
+      // The closed segment shows every row of its segment (lib/liveTail.ts ALL_ROWS_SHOWN).
+      ...(queue
+        ? {
+            liveTail: true as const,
+            liveRowsSeq: ALL_ROWS_SHOWN,
+            ...messageHoldPatch(NO_HOLD),
+            liveTailText: "",
+            ...(prefix !== "" ? { queueLead: prefix } : {}),
+            queueTextCut: closedFields?.queueTextCut,
+          }
+        : {}),
     });
     if (stRow !== null) {
       await traceRegressionSummary(ctx, stRow, {
@@ -6538,6 +6899,9 @@ export const splitSegment = internalMutation({
       ...(message.routedAgentId !== undefined ? { routedAgentId: message.routedAgentId } : {}),
       ...(message.boundInstance !== undefined ? { boundInstance: message.boundInstance } : {}),
       ...(orderTime !== undefined ? { orderTime } : {}),
+      // Queue mode: the new segment inherits the mark (its due rows may lie before the cut).
+      ...(queue ? { liveTail: true as const } : {}),
+      ...(queue && message.liveRowsSeq !== undefined ? { liveRowsSeq: message.liveRowsSeq } : {}),
       text: "",
       updatedAt: now,
     });
@@ -6547,7 +6911,8 @@ export const splitSegment = internalMutation({
       userId: message.userId,
       generation: message.runId ?? null,
       ...(message.boundInstance !== undefined ? { boundInstance: message.boundInstance } : {}),
-      text: "",
+      text: carriedOwn,
+      ...(queue ? { liveTail: true as const } : {}),
       updatedAt: now,
     });
     await traceStream(ctx, {
@@ -6747,6 +7112,15 @@ async function recordLateFinalKey(
   await ctx.db.insert("lateFinalWrites", { chatId, writeKey: key, messageId, createdAt: now });
 }
 
+/** `base` with a late final `add` joined: a LONGER view of the text the same write added
+ *  last (the whole text, or its last paragraph) replaces it; anything else is added. */
+function withLongerView(base: string, add: string): string {
+  if (base.trim() === "" || add.startsWith(base)) return add;
+  const cut = base.lastIndexOf("\n\n");
+  if (cut >= 0 && add.startsWith(base.slice(cut + 2))) return base.slice(0, cut + 2) + add;
+  return `${base}\n\n${add}`;
+}
+
 /**
  * A DISTINCT late final of a settled run (CU-8): joined to the run's bubble when the
  * bridge names one, else a settled bubble of its own.
@@ -6790,13 +7164,24 @@ export const appendLateFinal = internalMutation({
       await assertMessageBound(ctx, bubble, boundInstanceName);
       // …and its own session's only: a key answers the session that recorded it.
       if (!bubbleInScope(bubble, { sessionKey: turnSessionKey })) return null;
-      if (bubble.text.includes(add)) return bubble._id;
-      // A LONGER view of the text this write opened the bubble with (the bridge's debt
-      // grew between two passes) replaces it; anything else is added, as for any join.
-      await ctx.db.patch(bubble._id, {
-        text: bubble.text.trim() === "" || add.startsWith(bubble.text) ? add : `${bubble.text}\n\n${add}`,
-        updatedAt: now,
-      });
+      // A settled queue bubble keeps its own text apart (lib/liveTail.ts): the repeat
+      // reads and writes THAT text, and its stored text is composed again (codex 0.106.0
+      // pass 7) — patching `text` alone left the own text short, and the next
+      // composition dropped what this write added.
+      const queue = inQueueMode(bubble);
+      const base = queue ? queueOwnText(bubble) : bubble.text;
+      // The same rule as the write it repeats: a text the bubble already shows (its rows
+      // included) adds nothing (codex 0.106.0 pass 14).
+      if (bubble.text.includes(add) || base.includes(add)) return bubble._id;
+      // A LONGER view of the text this write added (the bridge's debt grew between two
+      // passes) replaces it; anything else is added, as for any join.
+      const next = withLongerView(base, add);
+      if (queue) {
+        await ctx.db.patch(bubble._id, { updatedAt: now });
+        await editSettledOwnText(ctx, bubble._id, (own) => withLongerView(own, add));
+      } else {
+        await ctx.db.patch(bubble._id, { text: next, updatedAt: now });
+      }
       return bubble._id;
     }
     const existing = messageId === undefined ? null : await ctx.db.get(messageId);
@@ -6818,10 +7203,15 @@ export const appendLateFinal = internalMutation({
       if (key !== undefined) await recordLateFinalKey(ctx, await ctx.db.get(chatId), chatId, key, existing._id, now);
       // Idempotent: a retransmit of the same final finds its text already there.
       if (existing.text.includes(add)) return existing._id;
-      await ctx.db.patch(existing._id, {
-        text: existing.text.trim() === "" ? add : `${existing.text}\n\n${add}`,
-        updatedAt: now,
-      });
+      // A settled queue bubble (lib/liveTail.ts): the final joins its own text, and the
+      // stored text is composed again from its rows and that.
+      const join = (own: string) => (own.trim() === "" ? add : `${own}\n\n${add}`);
+      if (inQueueMode(existing)) {
+        await ctx.db.patch(existing._id, { updatedAt: now });
+        await editSettledOwnText(ctx, existing._id, join);
+      } else {
+        await ctx.db.patch(existing._id, { text: join(existing.text), updatedAt: now });
+      }
       return existing._id;
     }
     const chat = await ctx.db.get(chatId);
@@ -6870,24 +7260,59 @@ export const completeSettledText = internalMutation({
     messageId: v.id("messages"),
     runId: v.string(),
     text: v.string(),
+    /** Queue mode: `text` REPLACES the bubble's own text (the gateway's tail), with the
+     *  repère of the frame that carried it. */
+    tail: v.optional(v.literal(true)),
+    ...rowsArg,
     ...boundArg,
   },
   returns: v.boolean(),
-  handler: async (ctx, { messageId, runId, text, boundInstanceName }) => {
+  handler: async (ctx, { messageId, runId, text, tail, rows, boundInstanceName }) => {
     const message = await ctx.db.get(messageId);
     if (message === null || message.role !== "assistant") return false;
     await assertMessageBound(ctx, message, boundInstanceName);
     if (message.status === "streaming" || message.runId !== runId) return false;
     if (message.rowLayout !== undefined) return false;
-    if (text === message.text) return true;
+    // A settled queue bubble (lib/liveTail.ts): the completion extends its OWN text — the
+    // terminal's queue the bridge holds — and the stored text is composed again.
+    // QUEUE MODE, a replacement (codex 0.106.0 pass 9): the run's tail after its bubble
+    // settled — the gateway withdrew what its transcript recorded, so it never extends the
+    // text held. Applied as a live `replace` is (lib/liveTail.ts `stepTail`): shown once the
+    // rows its repère needs are stored, waiting until then; the wait and the stored text in
+    // one write. Refused only past what ONE settled document can hold beside its lead (codex
+    // 0.106.0 pass 10): a refusal falls back to a late final, which keeps far less.
+    if (tail === true && inQueueMode(message)) {
+      if (text.length > SEGMENT_TEXT_MAX_CHARS || utf8Bytes(text) + utf8Bytes(queueLeadOf(message)) > MAX_SETTLED_TEXTS_BYTES) return false;
+      const shownOwn = message.liveTailText ?? message.text;
+      const holds = holdsOfMessage(message);
+      if (rows === undefined && text === (holds.pending ?? shownOwn)) return true;
+      const step = settledWaitWithinBound(
+        await stepTail(ctx, message, shownOwn, holds, text, rows === undefined ? undefined : boundedMark(rows), true),
+        queueLeadOf(message),
+        message.liveRowsSeq,
+      );
+      await ctx.db.patch(messageId, { updatedAt: Date.now() });
+      await materializeQueueText(ctx, messageId, step.text, undefined, { holds: step.holds, ...(step.mark !== undefined ? { mark: step.mark } : {}) });
+      return true;
+    }
+    // A wait still open holds the terminal's queue: the text the completion extends
+    // (codex 0.106.0 pass 8), the one shown gaining the same addition.
+    const own = inQueueMode(message) ? (message.pendingTail ?? queueOwnText(message)) : message.text;
+    if (text === own) return true;
     if (
       text.length > SEGMENT_TEXT_MAX_CHARS ||
-      text.length <= message.text.length ||
-      !text.startsWith(message.text)
+      text.length <= own.length ||
+      !text.startsWith(own)
     ) {
       return false;
     }
-    await ctx.db.patch(messageId, { text, updatedAt: Date.now() });
+    if (inQueueMode(message)) {
+      const added = text.slice(own.length);
+      await ctx.db.patch(messageId, { updatedAt: Date.now() });
+      await editSettledOwnText(ctx, messageId, (t) => t + added);
+    } else {
+      await ctx.db.patch(messageId, { text, updatedAt: Date.now() });
+    }
     return true;
   },
 });

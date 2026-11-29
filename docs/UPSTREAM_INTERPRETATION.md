@@ -350,17 +350,18 @@ identical. The two broken anchors are real and are each recorded:
 **The RETRACTION delta, handled without a capture.** 2026.9.5 adds a retraction —
 `delta { deltaText: "", replace: true }`, carrying a `message` whose text is empty.
 The append path still drops any delta whose text is empty
-(`bridge/src/providers/openclaw/normalizer.ts:2128`, the `&& deltaText` guard), so
+(`bridge/src/providers/openclaw/normalizer.ts:2160`, the `&& deltaText` guard), so
 the retraction has its own branch in `handleChat`. From v2026.10.33 the same frame closes
 every run whose text was committed to the transcript (§1): on the wire, a text taken back and
 a text recorded are one frame, and the Control UI tells them apart by its durable rows. The
-bubble does so by the transcript too (§1, "Live text is retired"): the emptying is held at
-once and WRITTEN with what replaces the text shown — the run's next text, or the terminal
-(a declared empty snapshot ahead of an empty final) — never on its own. A real retraction
-therefore still ends on an empty bubble; a recorded text never leaves the screen. Both are
-covered by deterministic tests, the retraction in upstream's own shape and the recording on
-frames captured at v2026.10.33 (`bridge/test/retired-live-text.test.ts`). The `assistant`
-stream's own retraction (`text: ""` with `replace`) is not read: the `chat` delta carries it.
+bridge does not tell them apart either (§1, "Live text is retired"): from that version the
+bubble's live text is the stream as given, the empty rewrite included, and Convex shows the
+run's rows before it. On an earlier (or unknown) gateway the empty rewrite is held and written
+with what replaces the text shown — the run's next text, or a declared empty snapshot ahead of
+the terminal — never on its own, as 0.105.1 did. Covered by deterministic tests: frames
+captured at v2026.10.33, and hand-built sequences compared with the events the 0.105.1
+normalizer produced for them (`bridge/test/retired-live-text.test.ts`). The `assistant` stream's own retraction
+(`text: ""` with `replace`) is not read: the `chat` delta carries it.
 
 **Revision of 2026-09-12 (v2026.9.2 → v2026.9.4).** Re-verified zone by zone
 against the upstream tag (report:
@@ -548,38 +549,71 @@ sent by the bridge, all optional.
   `inFlightRun.text` is that tail too. The Control UI replaces its stream with the delta's
   `message`, whatever its length; the gateway now does the cutting the client used to do. On
   2026.9.36 a run's buffer stays cumulative from its first delta to its terminal.
-  **Atrium** shows a live bubble from ONE carrier, its live text: its rows make its text only
-  once its runs are over (§7). Written as it arrives, the emptied tail therefore blanked the
-  answer on screen from that delta to the terminal (measured below: 22 to 732 ms, at the end
-  of every turn). The bridge reads the frame against the transcript instead, as the Control
-  UI's two carriers do (`$UP/ui/src/pages/chat/chat-gateway.ts:446-457`, "ignoring it would keep
-  already-saved text visible beside its durable row"):
-  - a VISIBLE assistant row of the same run was recorded (`session.message`, handed over by
-    the reconciler in the frames' order): the text changed carrier. Nothing is written, the
-    bubble keeps it, and the stream's later text is shown after it with the gateway's own
-    item boundary (`$UP/src/gateway/agent-event-assistant-text.ts`, `boundaryNewlines`) —
-    what the terminal's complete `content` then states. The row and the delta travel on two
-    sockets: measured, the row first in 168 of 190 emptyings and up to 2 ms after the delta
-    in the others, so a row settles the emptying already read or the next one;
-  - no such row is known (a text really taken back; a bridge that does not hear the
-    transcript): the emptying is held as before, and written with what replaces the text
-    shown — the run's next text or the terminal — never on its own.
-  A row is this emptying's only until the run's stream states another text: a `message`-tool
-  send is recorded as a visible row and withdraws nothing. A replacement to a NON-empty
-  shorter tail (one message recorded while the next is already streaming) is still read as
-  the declared rewrite it is: the bubble is cut to the tail until the terminal. Measured on
-  the bench (revision note above): the frame arrives once per run, after the last text, with
-  an empty tail, 22 to 732 ms before the terminal. A reply that commits one message and then
-  writes another — the retirement in the middle of the answer — is not in the catalogue: that
-  path is covered on hand-built frames in upstream's wire-test shape only.
+  **Atrium** reads the stream the way the Control UI does, with the same two carriers
+  (`$UP/ui/src/pages/chat/chat-gateway.ts:446-457`, "ignoring it would keep already-saved
+  text visible beside its durable row"). For a gateway at 2026.10.33 or later (QUEUE MODE,
+  normalizer.ts `liveTextIsTail`) the bridge composes nothing: the bubble's live text is the
+  stream exactly as given, every `replace` is written as a declared replacement — the empty
+  one included — and every live-text write says it is a tail (`tail: true` on Convex's
+  `appendDelta`, `setSnapshot`, `splitSegment` and `finalize`). The gateway publishes a
+  recorded row BEFORE the replacement that withdraws its text (`holdDelta`/`holdTerminal`,
+  `$UP/src/gateway/server-chat.ts`), an order that holds on one connection only
+  (`$UP/src/gateway/server-broadcast.ts:431,640`, `seq` per connection). So the conversation
+  socket subscribes its own session's rows per key (`sessions.messages.subscribe {key}`, as
+  the Control UI does; never `sessions.subscribe`, whose all-sessions traffic broke the turn
+  path in July), and the bridge writes each replacement and terminal with its REPÈRE: the
+  highest `seq` of the turn's run rows read before it on that socket (a row of no run, or of
+  another run, may come from another connection and moves nothing), and its assistant rows
+  with text
+  (`bridge/src/providers/openclaw/row-ledger.ts`). Convex shows the run's rows up to the
+  repère, then the text as given, swapping the two in one transaction once those rows are
+  stored (`convex/lib/liveTail.ts`). No text is compared: a withdrawal may take any item, not
+  only the head — an earlier unsaved item stays while a later one commits
+  (`$UP/src/gateway/server-chat-state.projection.test.ts:195-226`) — and nothing on the wire
+  names the item withdrawn (the retirement key never reaches the row). A replacement read
+  before any row on the socket (the subscription not active yet) shows every row stored so
+  far, as a resumed bubble does. Three readings follow the gateway's own:
+  - a frame older (by its run `seq`) than the text shown is a copy and is not read; one at
+    the same position is the stream now — a rewrite carries the seq of the run's last
+    `agent` event (`$UP/src/gateway/server-chat-transcript-publication.ts:228`);
+  - a STEER cut settles the segment with nothing of the stream (it shows its rows) and opens
+    the next one on the stream as it stands, written only once the rows received before the
+    steer's own row are applied to Convex — the gateway records the message before the
+    steer (bench: the row at seq n, the steer at n + 1, 3 of 3). The steer's row is
+    broadcast twice under one seq, the second copy naming its target; the cut is taken on
+    that copy, once;
+  - after a bridge restart (CU-22) the resumed turn's first text, and any delta re-read
+    from `inFlightRun` after a lost frame, is written as a replacement: both are the tail.
+  An unknown gateway version, and every version before 2026.10.33, keep 0.105.1's cumulative
+  reading unchanged (the golden replays of those versions are byte-identical, and hand-built
+  sequences with an emptied stream read as 0.105.1 read them). A terminal read again after
+  the turn settled is compared in the stream's terms too: its display tail against the tail
+  the bubble kept, so a repeat adds nothing and a distinct one adds only what it shows. Measured on
+  the bench: the frame arrives once per run, after the last text, with an empty tail, 22 to
+  732 ms before the terminal; on two sockets the row reached the bridge after the
+  replacement in 15 to 17 % of retirements, on one socket never (0 of 36). A reply that commits
+  one message and then writes another — the retirement in the middle of the answer — is
+  covered by the `retire-mid-answer` scenario and by hand-built orders of the rows and the
+  replacements reaching Convex (`convex/liveTail.test.ts`, every order of three items).
 - **The terminal carries `openclawDisplayContent` beside `content`** when part of the text
   was retired: the tail's text blocks and the canvas blocks, while `content` stays the
   COMPLETE text (`$UP/src/gateway/server-chat.ts:842-866`). The Control UI swaps `content`
   for the display field before it reads anything
   (`$UP/ui/src/pages/chat/chat-gateway.ts:102-110`), which is how it avoids showing the
-  committed rows twice. **Atrium** does not read the field: it takes the complete text, as on
-  2026.9.36, and its transcript projection already withholds a text its rows carry (§7).
-  Measured: an empty list on 189 finals, the widget's canvas block on 2, no duplicated answer.
+  committed rows twice. **Atrium** reads it the same way in queue mode: the terminal's text
+  is the display tail, `retired` says the gateway retired part of the run, and `content` rides
+  beside it as `complete`, the fallback of a conversation no row will ever complete. The tail
+  also covers a replacement the socket lost just before the terminal. A `final` with no
+  message keeps the stream as last given, as the Control UI materializes it. Measured: an
+  empty list on 189 finals, the widget's canvas block on 2.
+- **A message-tool send is its own transcript row, never stream text.** The gateway persists
+  each send as an assistant message of the run, marked as a delivery mirror
+  (`$UP/src/gateway/internal-source-reply-persistence.ts` `persistInternalSourceReply`,
+  `$UP/src/config/sessions/transcript.ts` `appendAssistantMessageToSessionTranscript`), and
+  no `chat` frame carries it. **Atrium** shows it in queue mode by that row only: a delivery
+  mirror retires nothing from the stream, so Convex shows it as soon as it is stored, and the
+  bridge adds nothing to the live text for it (in the cumulative mode the bridge still adds
+  the send to the bubble's text, as before).
 - **An admission stands in front of the event handler.** On 2026.9.36 the gateway's handler
   receives each agent event from the bus and works it synchronously. Now the function
   registered on the bus is an admission (`createAgentEventAdmission`) that hands the event on
@@ -1382,7 +1416,7 @@ on this version is not measured.
 ### Atrium behavior and verdict
 
 - Bridge derivation: `webchat-<sha256(sessionKey|clientMessageId)>`
-  (`bridge/src/providers/openclaw/openclaw-client.ts:1640-1651`), stable across Convex's at-least-once
+  (`bridge/src/providers/openclaw/openclaw-client.ts:1653-1664`), stable across Convex's at-least-once
   dispatch — this **exploits the upstream window correctly** (re-POSTs
   replay/`in_flight` while the run is active, since active entries outlive
   the TTL).
@@ -1531,6 +1565,56 @@ outside the repository) lists them against the upstream code.
   neither `error` nor `timeout`), so its row would show Done. Atrium shows "stopped" for a
   child the reader stopped, until the row speaks for another run (an "Interagir" turn), and a
   row read while the stop is still travelling does not bring the "working" state back.
+- **A live text that waits for its rows (2026.10.33, queue mode, §1).** The Control UI applies
+  a recorded row and the replacement that withdraws its text as its one socket delivers them.
+  Atrium reads them in that order too, but stores the rows and the text by two write paths:
+  a replacement whose repère names a row not stored yet waits for it before the bubble
+  changes, so the withdrawn text is never shown twice nor dropped. Slower than the Control UI,
+  never lossy:
+  - a row never stored (its live post lost) keeps the wait until the terminal's read brings
+    it, or the projection composes the bubble from its rows;
+  - a row whose text is over Atrium's bound (768 KiB) is stored without it: the wait keeps the
+    live text that holds it until the projection composes the bubble;
+  - a wait whose two texts (the one shown, the next) would pass one document's bound shows the
+    next at once — a text may then show twice for a moment, never a write refused;
+  - a live text over 400 KiB (`QUEUE_MAX_TEXT_BYTES`) takes the bubble out of the queue mode
+    for the rest of its turn: its wait becomes its text, and each later write is shown as
+    the cumulative mode shows it — its stored rows, then what the live text holds that no
+    row says yet (`src/chat/streamTail.ts`, the Control UI's fresh-adoption rule), with no
+    wait. A part the gateway withdrew may then be missing for a moment, until its row is
+    stored; the settled bubble is composed from its rows. The queue mode's waits keep two
+    texts and compose every row in one transaction, which no longer fits Convex's bounds
+    (one document, one transaction's reads) past that size. The next turn's bubble opens in
+    the queue mode again;
+  - a wait names at most 64 rows (`MAX_ROWS_NEEDED`); once more are missing, the rows already
+    stored are left out and the oldest missing kept, and past that bound it carries a mark no
+    row satisfies (`OVERFLOW_REF`) — it then ends at the run's explicit terminal in the
+    transcript, read up to its repère (the bridge carries a terminal with the read that left
+    after it), or when the projection composes the bubble;
+  - a bubble shows at most 400 laid-out rows (`LAYOUT_MAX_ROWS`); the shown rows past them end
+    its composition in an entry of their own, so a reply behind many rows is never left out.
+    A run's rows are scanned up to 1 600 (`ROWS_SCANNED`) — hidden ones (tool results) counted
+    there, their texts not read for the composition; past that scan, a replacement without a
+    repère keeps the text shown;
+  - a settled bubble's stored `text` is a copy that may be cut to fit beside its own text and
+    its lead (`queueTextCut`); the archive export, the Markdown export and a fork compose the
+    whole answer again (up to 960 KiB) within a shared read budget, and keep the stored copy
+    past it. A display group's Copy, Read aloud and quote read the whole answer the view gives;
+  - the pairing of stored rows with their waits reads a share of one apply's transaction; the
+    runs past it are paired by a continuation (`pairQueueRunsLater`);
+  - every reader of a run's rows counts what it reads (bytes, index reads, documents scanned)
+    within Convex's per-call limits: the chat view composes its bubbles within one budget (a
+    bubble past it, or composed from rows not all read, shows its stored text); a terminal
+    reads the run's rows once for all its readers (`RunRowsCache`); a late link takes one
+    segment a call. A fork or an archive copies a bubble no projection laid out yet AS SHOWN —
+    a layout over its lead, rows and own text — when that layout fits what the copy and the
+    archive's import take, else its whole text;
+  - a page left open on an older SPA across the deploy reads a settled reply's stored text
+    whole; while a reply streams it is given no row text to cut the live text by, but its own
+    rule still hides a live text equal to the rows' composition until it is reloaded;
+  - **M7**, the optional SSE transport: the live text and the rows reach the reader on two
+    channels, so the swap can show for a few milliseconds what one transaction keeps together
+    on the reactive path.
 
 ## 8. When a run is over: the gateway says so, never a client clock (0.102.1)
 

@@ -129,13 +129,24 @@ async function liveBubble(t: T, chatId: Id<"chats">): Promise<Id<"messages">> {
   return id;
 }
 
-const link = (t: T, messageId: Id<"messages">) =>
-  t.mutation(internal.stream.linkRunBubble, {
-    messageId,
-    clientRunId: C,
-    runId: X,
-    boundInstanceName: "prod",
-  });
+/** The link as the bridge asks it (convex-writer.ts `linkRunBubble`): page after page until
+ *  Convex answers without a cursor (one segment a page from 0.106.0); the answer that
+ *  decides it — a refusal, or the last page's. */
+async function link(t: T, messageId: Id<"messages">): Promise<{ linked: boolean; continueCursor?: string }> {
+  let cursor: string | undefined;
+  for (let page = 0; page < 64; page++) {
+    const res = await t.mutation(internal.stream.linkRunBubble, {
+      messageId,
+      clientRunId: C,
+      runId: X,
+      boundInstanceName: "prod",
+      ...(cursor !== undefined ? { cursor } : {}),
+    });
+    if (!res.linked || res.continueCursor === undefined) return res;
+    cursor = res.continueCursor;
+  }
+  throw new Error("the link never ended");
+}
 
 /** The live terminal, under the name the bridge writes with. */
 const liveFinal = (t: T, messageId: Id<"messages">) =>
@@ -797,7 +808,7 @@ describe("a linked run cut into more segments than one page", () => {
   async function linkAll(t: T, messageId: Id<"messages">) {
     const answers: Array<{ linked: boolean; continueCursor?: string }> = [];
     let cursor: string | undefined;
-    for (let page = 0; page < 10; page++) {
+    for (let page = 0; page < 64; page++) {
       const res = await t.mutation(internal.stream.linkRunBubble, {
         messageId,
         clientRunId: C,

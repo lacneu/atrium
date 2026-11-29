@@ -44,6 +44,7 @@ import {
 } from "./approval-identity.js";
 import { redactAllQuestionAnswers } from "../../core/secret-answer-redaction.js";
 import { errForLog } from "../../core/log-safe-error.js";
+import { RowLedger, type LedgerSnapshot } from "./row-ledger.js";
 
 // Cap on the pre-ack frame stash (see `pendingFrames`): bounds memory if a
 // dispatch fails and beginTurn never drains it. Generous — a whole turn's worth.
@@ -283,10 +284,15 @@ export class RunManager {
     this.sink.liveFilesOff = true;
   }
 
-  /** Where the turn's `chat.gateway_pressure` trace reads the gateway version from. */
+  /** Where the turn's `chat.gateway_pressure` trace, and every normalizer of this session
+   *  (normalizer.ts `liveTextIsTail`), read the gateway version from. */
   setGatewayVersionSource(source: () => string | null): void {
     this.sink.setGatewayVersionSource(source);
+    this.gatewayVersion = source;
+    this.normalizer.setGatewayVersionSource(source);
+    this.sink.setLiveTextTailSource(() => this.normalizer.liveTextIsTail());
   }
+  private gatewayVersion: () => string | null = () => null;
 
   // ── TRANSCRIPT PROJECTION `on` (redesign phase 3) ─────────────────────────────────
   //
@@ -433,8 +439,12 @@ export class RunManager {
       copy = { ...original, payload: { ...original.payload, runId: execution } };
       this.canonicalCopies.set(original, copy);
     }
-    // A frame that waited under its client name (a stash) was read once already.
+    // A frame that waited under its client name (a stash) was read once already…
     if (this.observedFrames.has(original)) this.observedFrames.add(copy);
+    // …and keeps the repère of its arrival — `undefined` included (codex 0.106.0 pass 4).
+    if (this.frameLedger.has(original) && !this.frameLedger.has(copy)) {
+      this.frameLedger.set(copy, this.frameLedger.get(original));
+    }
     return copy as unknown as T;
   }
 
@@ -475,7 +485,7 @@ export class RunManager {
   // The turn keeps the name it was opened under, which is also the one the gateway
   // stops (`foregroundRunId`), and the link is held the other way round: the
   // TRANSCRIPT's name of the run is translated where the transcript speaks to the turn
-  // (`settleFromTranscript`, `onAssistantRow`, `onUserRow`, the foreground runs Convex is
+  // (`settleFromTranscript`, `onUserRow`, the foreground runs Convex is
   // asked about, the terminal the reconciler posts — `transcriptFrame`), and Convex is
   // told that the bubble shows the execution run's rows (`linkRunBubble`) before any row
   // of that run is posted (`runLinksRecorded`). Convex keeps the fact with the bubble —
@@ -505,6 +515,22 @@ export class RunManager {
   private localRunName(runId: string): string {
     return this.runAliases.get(runId) ?? this.lateClientRuns.get(runId) ?? runId;
   }
+
+  /** QUEUE MODE: the repère of each `replace` and terminal read (row-ledger.ts), for this
+   *  turn's runs under every name the gateway gives them (a late link included). */
+  setRowLedger(ledger: RowLedger): void {
+    this.rowLedger = ledger;
+    this.normalizer.rowsMarkSource = (frame) => {
+      if (frame === null) return undefined;
+      const own = [...this.normalizer.ownRunIds];
+      return RowLedger.markOf(this.frameLedger.get(frame), (runId) => own.some((r) => this.sameRun(r, runId)));
+    };
+  }
+  /** QUEUE MODE: the row ledger of this session's socket (`setRowLedger`), and the ledger as
+   *  it stood when each `chat` frame arrived — a frame worked later keeps the repère of its
+   *  arrival, read off the frame the normalizer is reading (`Normalizer.feed`). */
+  private rowLedger: RowLedger | null = null;
+  private readonly frameLedger = new WeakMap<object, LedgerSnapshot | undefined>();
 
   /** Whether two run ids name ONE run, as far as this session knows the gateway's links. */
   sameRun(a: string, b: string): boolean {
@@ -803,7 +829,14 @@ export class RunManager {
    * we hold that the gateway STEERED into the foreground run cuts that run's bubble —
    * what the run writes next is the answer to the steered message.
    */
-  async onUserRow(row: { sendId?: string; steerTargetRunId?: string }): Promise<void> {
+  async onUserRow(
+    row: { sendId?: string; steerTargetRunId?: string },
+    /** Settles once the rows received before this one are applied to Convex
+     *  (TranscriptShadow `onUserRow`): in queue mode the cut waits for it — the segment it
+     *  settles shows its rows, and the gateway records them before the steer (S2 bench,
+     *  2026.10.33: the row before the steer at seq n, the steer at n + 1). */
+    rowsBefore?: Promise<void>,
+  ): Promise<void> {
     if (row.sendId === undefined) return;
     const held = this.heldInputs.get(row.sendId);
     if (held === undefined || held.steered) return;
@@ -827,11 +860,16 @@ export class RunManager {
         }
         return;
       }
+      const tail = this.normalizer.liveTextIsTail();
+      // Inside the unit: the run's next frames wait with the cut, or their text would land
+      // in the segment being settled.
+      if (tail && rowsBefore !== undefined) await rowsBefore;
       let split: boolean;
       try {
         split = await this.sink.splitSegment(
           held.userMessageId,
           this.normalizer.currentSegmentText,
+          tail ? { tail: true } : undefined,
         );
       } catch (err) {
         held.steered = false;
@@ -841,27 +879,11 @@ export class RunManager {
         );
         return;
       }
-      if (split) this.normalizer.splitSegment();
+      // Queue mode: the stream not recorded yet opens the new segment.
+      if (split) await this.sink.apply(this.normalizer.splitSegment());
       console.log(
         `[send] steered input ${split ? "cut the run's bubble" : "joined the run (no bubble to cut)"} run=${target.slice(0, 60)}`,
       );
-    });
-  }
-
-  /**
-   * A transcript ASSISTANT row of this session that a reader sees (`session.message`):
-   * the run that wrote it has that text recorded. The live text needs the fact when the
-   * gateway then withdraws the text from the run's stream (2026.10.33 — normalizer.ts
-   * `recordedText`). Taken in the frames' own order, under the one name the run's frames
-   * are read by (`canonicalFrame`).
-   */
-  async onAssistantRow(row: { runId?: string; seq: number }): Promise<void> {
-    if (row.runId === undefined) return;
-    const runId = row.runId;
-    // The other name of the run, whichever of the two its turn has here.
-    const other = this.runAliases.get(runId) ?? this.lateClientRuns.get(runId);
-    await this.runOrdered(() => {
-      this.normalizer.noteAssistantRowRecorded(other === undefined ? [runId] : [other, runId], row.seq);
     });
   }
 
@@ -931,7 +953,12 @@ export class RunManager {
     if ((this.sink.active || this.sink.finalizing) && this.normalizer.ownRunIds.has(rid)) {
       return null;
     }
-    return { runId: rid, text: visibleFinalText(f.payload?.message), settled: record, writeKey: randomUUID() };
+    // Queue mode: what a final shows is its display tail, and the record it is compared
+    // with is what the bubble's live text held (the tail too): the run's recorded text is
+    // in its rows, and a repeat of the terminal adds nothing.
+    const message = f.payload?.message;
+    const text = this.normalizer.liveTextIsTail() ? displayFinalText(message) : visibleFinalText(message);
+    return { runId: rid, text, settled: record, writeKey: randomUUID() };
   }
 
   /**
@@ -1554,6 +1581,7 @@ export class RunManager {
     // segments, which their own bubbles already show.
     if (segmentPrefix !== undefined) this.normalizer.restoreSegmentPrefix(segmentPrefix);
     this.normalizer.noteRunStarted(runId, now);
+    this.normalizer.noteResumedTail();
     // The late link the previous process stated is Convex's fact of the bubble: read again
     // here, the transcript's word on the run (its settle, its approvals, its foreground
     // name) reaches the resumed turn as it reached the turn that opened it.
@@ -1782,12 +1810,27 @@ export class RunManager {
     // let it vanish.
     // One run, one name — before the observation, the facts, the lanes and the routing.
     const frame = this.canonicalFrame(arrived);
+    this.noteArrivalLedger(frame);
     if (this.replayGate !== null) await this.behindReplay(frame);
     try {
       await this.feedInner(frame, now);
     } catch (err) {
       protocolDrift.observeException(frame, err, "feed");
       throw err;
+    }
+  }
+
+  /** The repère of a `chat` frame is the row ledger at its ARRIVAL, before any wait: a frame
+   *  worked later (the pre-ack replay, a stash) keeps it (`setRowLedger`). */
+  private noteArrivalLedger(frame: unknown): void {
+    if (
+      this.rowLedger !== null &&
+      typeof frame === "object" &&
+      frame !== null &&
+      (frame as { event?: unknown }).event === "chat" &&
+      !this.frameLedger.has(frame)
+    ) {
+      this.frameLedger.set(frame, this.rowLedger.snapshot());
     }
   }
 
@@ -2106,6 +2149,12 @@ export class RunManager {
     this.reofferCompletions();
     const completion = this.normalizer.settledCompletion(frame as never);
     if (completion !== null) {
+      // QUEUE MODE: the repère of the frame that carried the tail — the rows its run's
+      // gateway had recorded when it sent it (`noteArrivalLedger`), of THAT run.
+      if (completion.tail === true && typeof frame === "object" && frame !== null) {
+        const rows = RowLedger.markOf(this.frameLedger.get(frame), (runId) => this.sameRun(completion.runId, runId));
+        if (rows !== undefined) completion.rows = rows;
+      }
       this.offerCompletion(completion);
       return;
     }
@@ -2282,7 +2331,9 @@ export class RunManager {
         }
         // This text is SETTLED (written, joined, or dropped). A newer text offered
         // meanwhile is the debt now (the same text, once written, is done).
-        if (kept.offer !== offer && !(outcome === "written" && kept.offer?.text === offer.text)) continue;
+        // In queue mode the same text with a newer repère is NOT that write: its rows would stay
+        // unshown (codex 0.106.0 pass 11).
+        if (kept.offer !== offer && !(outcome === "written" && kept.offer !== null && sameOffer(kept.offer, offer))) continue;
         kept.settledOffer = kept.offer;
       }
       // What waited behind the debt, in order. A final whose write failed stays at the
@@ -2329,7 +2380,12 @@ export class RunManager {
   ): Promise<SettledWriteOutcome> {
     if (record.messageId === null) return "refused";
     try {
-      return (await this.sink.completeSettledText(record.messageId, runId, offer.text))
+      return (await this.sink.completeSettledText(
+        record.messageId,
+        runId,
+        offer.text,
+        offer.tail === true ? { tail: true, ...(offer.rows !== undefined ? { rows: offer.rows } : {}) } : undefined,
+      ))
         ? "written"
         : "refused";
     } catch (e) {
@@ -2916,6 +2972,7 @@ export class RunManager {
   /** The private normalizer that reads a closed run's later frames as its turn would. */
   private laneNormalizer(runId: string, now: number): Normalizer {
     const normalizer = new Normalizer(this.sessionKey, this.providerSessionId);
+    normalizer.setGatewayVersionSource(this.gatewayVersion);
     normalizer.beginTurn(now);
     normalizer.noteRunStarted(runId, now);
     return normalizer;
@@ -3195,6 +3252,17 @@ function textBeyond(full: string, shown: string): string {
   return [head, tail].filter((x) => x !== "").join("\n\n");
 }
 
+/** What a `chat` final shows in queue mode: its display tail when the gateway retired part
+ *  of the run (`openclawDisplayContent`, src/shared/assistant-display-content.ts
+ *  `projectAssistantDisplayContent`), else its visible text. */
+function displayFinalText(message: unknown): string {
+  if (typeof message !== "object" || message === null) return "";
+  const m = message as { role?: unknown; openclawDisplayContent?: unknown };
+  return m.role === "assistant" && Array.isArray(m.openclawDisplayContent)
+    ? visibleFinalText({ content: m.openclawDisplayContent })
+    : visibleFinalText(message);
+}
+
 /** The visible text of a `chat` final's message: its `text` parts (never thinking or
  *  tool blocks), else its `text` field. */
 function visibleFinalText(message: unknown): string {
@@ -3214,4 +3282,12 @@ function visibleFinalText(message: unknown): string {
   }
   if (typeof m.content === "string") return m.content.trim();
   return typeof m.text === "string" ? m.text.trim() : "";
+}
+
+/** Two offers of a settled bubble's text that one write covers: the same text — and, in
+ *  queue mode, the same repère. */
+function sameOffer(a: SettledCompletion, b: SettledCompletion): boolean {
+  if (a.text !== b.text || (a.tail === true) !== (b.tail === true)) return false;
+  if (a.tail !== true) return true;
+  return JSON.stringify(a.rows ?? null) === JSON.stringify(b.rows ?? null);
 }

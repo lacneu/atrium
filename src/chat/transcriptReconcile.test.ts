@@ -16,7 +16,7 @@ import { api, internal } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import schema from "../../convex/schema";
 import { parseHistoryReply } from "../../bridge/src/providers/openclaw/transcript-rows";
-import { convertConvexMessage } from "./convertMessage";
+import { convertConvexMessage, isEmptyQueueSegment, overlayLiveText } from "./convertMessage";
 import { toolCardDisplay } from "./toolActivityView";
 import type { ConvexMessageView } from "./convexTypes";
 
@@ -268,7 +268,7 @@ describe("a late-linked active bubble shows its execution run's rows now", () =>
 });
 
 // CODEX REVIEW 8.
-describe("codex review 8 — the view of an active bubble does not depend on when it opened, and keeps the text as written", () => {
+describe("codex review 8 —the view of an active bubble does not depend on when it opened, and keeps the text as written", () => {
   test("rows, then the copy, then the bubble opens, then the same read: the file is shown copied and the widget at once", async () => {
     const t = convexTest(schema, modules);
     const ids = await seed(t);
@@ -1122,4 +1122,220 @@ describe("codex review 17 — an `on` conversation shows the same after export, 
     expect(await viewOf(t, ids.userId, await exportImport(t, ids.userId, ids.chatId))).toEqual(before);
     expect(await viewOf(t, ids.userId, await forkOf(t, ids.userId, ids.chatId))).toEqual(before);
   }, 120_000);
+});
+
+// QUEUE MODE (OpenClaw ≥ 2026.10.33, convex/lib/liveTail.ts), end to end: the stream written
+// as the gateway sends it (`tail`), the rows posted on their own socket, Convex pairing the
+// two, the SPA showing the rows and then the live text as it is (`overlayLiveText`,
+// `isEmptyQueueSegment`). Each interleaving of codex passes 6 to 10 (design §4), asserted
+// at EVERY observable instant: what a reader sees, bubble by bubble.
+// Each `replace` and terminal is written with the repère the bridge read it with — the rows the
+// gateway recorded before it on the conversation socket (bridge row-ledger.ts); the rows reach
+// Convex by another write path, before or after.
+describe("queue mode, end to end: the interleavings of codex passes 6 to 10", () => {
+  type Mark = { through: number; needed: Array<{ runId: string; seq: number }> };
+  const mk = (through: number, ...needed: Array<[string, number]>): Mark => ({ through, needed: needed.map(([runId, seq]) => ({ runId, seq })) });
+  const delta = (t: T, m: Id<"messages">, text: string, runId = R) =>
+    t.mutation(internal.stream.appendDelta, { messageId: m, text, expectedRunId: runId, boundInstanceName: "prod", tail: true } as never);
+  const replace = (t: T, m: Id<"messages">, text: string, rows?: Mark, runId = R) =>
+    t.mutation(internal.stream.setSnapshot, {
+      messageId: m,
+      text,
+      replace: true,
+      tail: true,
+      expectedRunId: runId,
+      boundInstanceName: "prod",
+      ...(rows !== undefined ? { rows } : {}),
+    } as never);
+  const terminal = (t: T, m: Id<"messages">, text: string, retired: boolean, rows?: Mark, runId = R) =>
+    t.mutation(internal.stream.finalize, {
+      messageId: m,
+      status: "complete",
+      text,
+      tail: true,
+      ...(retired ? { retired: true } : {}),
+      expectedRunId: runId,
+      boundInstanceName: "prod",
+      ...(rows !== undefined ? { rows } : {}),
+    } as never);
+  const row = (entryId: string, seq: number, text: string, runId = R): Row => ({
+    entryId,
+    seq,
+    role: "assistant",
+    runId,
+    hidden: false,
+    visible: true,
+    text,
+    blocks: [{ type: "text", text }],
+  });
+  const steer = (seq: number, sendId: string): Row => ({
+    entryId: `${sendId}:user`,
+    seq,
+    role: "user",
+    runId: sendId,
+    sendId,
+    steerTargetRunId: R,
+    hidden: false,
+    visible: true,
+    text: "et aussi ?",
+  });
+  async function steeredInput(t: T, ids: { userId: Id<"users">; chatId: Id<"chats"> }, sendId: string) {
+    return await t.run((ctx) =>
+      ctx.db.insert("messages", { chatId: ids.chatId, userId: ids.userId, role: "user" as const, status: "complete" as const, text: "et aussi ?", sendId, updatedAt: 2 }),
+    );
+  }
+  const cut = async (t: T, m: Id<"messages">, after: Id<"messages">) =>
+    (await t.mutation(internal.stream.splitSegment, { messageId: m, afterMessageId: after, text: "", tail: true, boundInstanceName: "prod" } as never)) as Id<"messages">;
+  /** What the reader sees, bubble by bubble, as the SPA builds the thread. */
+  async function seenNow(t: T, ids: { userId: Id<"users">; chatId: Id<"chats"> }): Promise<string[][]> {
+    const as = t.withIdentity({ subject: ids.userId });
+    const all = (await as.query(api.messages.listByChat, { chatId: ids.chatId as string })) as unknown as ConvexMessageView[];
+    const live = (await as.query(api.messages.getStreamingText, { chatId: ids.chatId as string })) as Array<{ messageId: string; text: string }>;
+    return all
+      .filter((m) => m.role === "assistant")
+      .map((m) => {
+        const overlay = m.status === "streaming" ? live.find((r) => String(r.messageId) === String(m._id)) : undefined;
+        return overlay === undefined ? m : overlayLiveText(m, overlay.text);
+      })
+      .filter((m) => !isEmptyQueueSegment(m))
+      .map((m) => texts(m));
+  }
+
+  test("P6-M: two items of the same text, one recorded — each shown once, never `A` three times", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const m = await startLive(t, ids.chatId);
+    await replace(t, m, "A\n\nA");
+    expect(await seenNow(t, ids)).toEqual([["A\n\nA"]]);
+    await apply(t, ids.chatId, [row("a3", 3, "A")], active);
+    expect(await seenNow(t, ids)).toEqual([["A\n\nA"]]);
+    await replace(t, m, "A more", mk(3, [R, 3]));
+    expect(await seenNow(t, ids)).toEqual([["A", "A more"]]);
+  });
+
+  test("P8-M3: a cut before anything was recorded, the row of the next segment late", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const m = await startLive(t, ids.chatId);
+    await delta(t, m, "Before.");
+    await apply(t, ids.chatId, [steer(2, "s1")], active);
+    const next = await cut(t, m, await steeredInput(t, ids, "s1"));
+    // The first segment has nothing of its own: not shown (Q3). The stream moved on.
+    expect(await seenNow(t, ids)).toEqual([["Before."]]);
+    await replace(t, next, "Before.\n\nAfter.", mk(2));
+    expect(await seenNow(t, ids)).toEqual([["Before.\n\nAfter."]]);
+    await apply(t, ids.chatId, [row("a3", 3, "Before.")], active);
+    expect(await seenNow(t, ids)).toEqual([["Before.\n\nAfter."]]);
+    await replace(t, next, "After.", mk(3, [R, 3]));
+    expect(await seenNow(t, ids)).toEqual([["Before.", "After."]]);
+    await replace(t, next, "", mk(4, [R, 3], [R, 4]));
+    await terminal(t, next, "", true, mk(4, [R, 3], [R, 4]));
+    expect(await seenNow(t, ids)).toEqual([["Before.", "After."]]);
+    await apply(t, ids.chatId, [row("a4", 4, "After.")], active);
+    expect(await seenNow(t, ids)).toEqual([["Before.", "After."]]);
+  });
+
+  // Each recorded item is retired by its own `replace` (lib/liveTail.ts, ordered pairing).
+  test("P9-M1: rows X/12, X/13 with the late link between them — each paired with its own `replace`", async () => {
+    const C = "webchat-client";
+    const X = "exec-run";
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const m = (await t.mutation(internal.stream.startAssistant, { chatId: ids.chatId, runId: C, turnSessionKey: SK, boundInstanceName: "prod" } as never)) as Id<"messages">;
+    await delta(t, m, "Un.\n\nDeux.", C);
+    await apply(t, ids.chatId, [row("x12", 12, "Un.", X)], { hasActiveRun: true, activeRunIds: [X] });
+    await t.mutation(internal.stream.linkRunBubble, { messageId: m, clientRunId: C, runId: X, boundInstanceName: "prod" });
+    await apply(t, ids.chatId, [row("x13", 13, "Deux.", X)], { hasActiveRun: true, activeRunIds: [X] });
+    expect(await seenNow(t, ids)).toEqual([["Un.\n\nDeux."]]);
+    await replace(t, m, "Deux.", mk(12, [X, 12]), C);
+    expect(await seenNow(t, ids)).toEqual([["Un.", "Deux."]]);
+    await replace(t, m, "", mk(13, [X, 12], [X, 13]), C);
+    expect(await seenNow(t, ids)).toEqual([["Un.", "Deux."]]);
+    expect((await t.run((ctx) => ctx.db.get(m)))?.liveRowsSeq).toBe(13);
+  });
+
+  test("P9-M2: the `replace` before its row, then a steer — nothing frozen, nothing doubled", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const m = await startLive(t, ids.chatId);
+    await delta(t, m, "Before.\n\nAfter.");
+    await replace(t, m, "After.", mk(2, [R, 2]));
+    expect(await seenNow(t, ids)).toEqual([["Before.\n\nAfter."]]);
+    await apply(t, ids.chatId, [row("a2", 2, "Before."), steer(3, "s1")], active);
+    expect(await seenNow(t, ids)).toEqual([["Before.", "After."]]);
+    const next = await cut(t, m, await steeredInput(t, ids, "s1"));
+    expect(await seenNow(t, ids)).toEqual([["Before."], ["After."]]);
+    await delta(t, next, " More.");
+    expect(await seenNow(t, ids)).toEqual([["Before."], ["After. More."]]);
+  });
+
+  test("P10-H1: a row recorded before the steer — its `replace` comes before the cut, each text once", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const m = await startLive(t, ids.chatId);
+    await delta(t, m, "One.\n\nTwo.");
+    await apply(t, ids.chatId, [row("a2", 2, "One.")], active);
+    expect(await seenNow(t, ids)).toEqual([["One.\n\nTwo."]]);
+    // On the conversation socket the row, then its `replace`, then the steer's row.
+    await replace(t, m, "Two.", mk(2, [R, 2]));
+    expect(await seenNow(t, ids)).toEqual([["One.", "Two."]]);
+    await apply(t, ids.chatId, [steer(3, "s1")], active);
+    const next = await cut(t, m, await steeredInput(t, ids, "s1"));
+    expect(await seenNow(t, ids)).toEqual([["One."], ["Two."]]);
+    await delta(t, next, " More.");
+    expect(await seenNow(t, ids)).toEqual([["One."], ["Two. More."]]);
+  });
+
+  test("P10-H2: a rewrite with no row before a steer, then the lifecycle close and a late completion", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const m = await startLive(t, ids.chatId);
+    await delta(t, m, "Before.\n\nAfter.");
+    await replace(t, m, "After.");
+    await apply(t, ids.chatId, [steer(3, "s1")], active);
+    const next = await cut(t, m, await steeredInput(t, ids, "s1"));
+    expect(await seenNow(t, ids)).toEqual([["After."]]);
+    await delta(t, next, " More.");
+    await t.mutation(internal.stream.finalize, {
+      messageId: next,
+      status: "error",
+      text: "After. More.",
+      error: "lifecycle",
+      tail: true,
+      expectedRunId: R,
+      boundInstanceName: "prod",
+    } as never);
+    // The late completion extends the queue (completeSettledText): `Complete.` is kept.
+    await t.mutation(internal.stream.completeSettledText, { messageId: next, runId: R, text: "After. More. Complete.", boundInstanceName: "prod" } as never);
+    const shownTexts = (await seenNow(t, ids)).flat().join("|");
+    expect(shownTexts).toContain("After. More. Complete.");
+    expect(shownTexts.match(/After\./g)?.length).toBe(1);
+  });
+});
+
+// CODEX PASS 11 [high]: a settled queue bubble the projection has not composed yet carries
+// its rows in its stored text (convex/lib/liveTail.ts `materializeQueueText`) — an archive
+// and a fork, which carry no transcript row, show what the reader saw.
+describe("queue mode: export, import and fork keep the rows a settled bubble shows", () => {
+  test("rows `Un.` then the queue `Deux.`: the copies show both", async () => {
+    const t = convexTest(schema, modules);
+    const ids = await seed(t);
+    const m = await startLive(t, ids.chatId);
+    const w = { expectedRunId: R, boundInstanceName: "prod", tail: true };
+    await t.mutation(internal.stream.appendDelta, { messageId: m, text: "Un.", ...w } as never);
+    await apply(t, ids.chatId, [{ entryId: "a3", seq: 3, role: "assistant", runId: R, hidden: false, visible: true, text: "Un.", blocks: [{ type: "text", text: "Un." }] }], active);
+    const rows = { through: 3, needed: [{ runId: R, seq: 3 }] };
+    await t.mutation(internal.stream.setSnapshot, { messageId: m, text: "", replace: true, rows, ...w } as never);
+    await t.mutation(internal.stream.appendDelta, { messageId: m, text: "Deux.", ...w } as never);
+    await t.mutation(internal.stream.finalize, { messageId: m, status: "complete", text: "Deux.", retired: true, rows, ...w } as never);
+    const seenIn = async (chatId: Id<"chats">) => {
+      const all = (await t.withIdentity({ subject: ids.userId }).query(api.messages.listByChat, { chatId: chatId as string })) as unknown as ConvexMessageView[];
+      return all.filter((x) => x.role === "assistant").map((x) => texts(x));
+    };
+    expect(await seenIn(ids.chatId)).toEqual([["Un.", "Deux."]]);
+    // The copies carry the bubble AS SHOWN: its rows and its own text, laid out (codex 0.106.0
+    // pass 37).
+    expect(await seenIn(await exportImport(t, ids.userId, ids.chatId))).toEqual([["Un.", "Deux."]]);
+    expect(await seenIn(await forkOf(t, ids.userId, ids.chatId))).toEqual([["Un.", "Deux."]]);
+  });
 });

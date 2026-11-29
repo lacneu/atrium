@@ -2,7 +2,7 @@
 // lib/bubbleProjectionStore.ts so stream.ts can ask it without importing the store
 // (which itself calls into stream.ts's finalize core).
 
-import type { Id } from "../_generated/dataModel";
+import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 
 /** Who may own a bubble a projection reads or writes: the instance whose bridge reads
@@ -85,6 +85,8 @@ export async function linkedClientRunOf(
   chatId: Id<"chats">,
   runId: string,
   scope: BubbleScope = {},
+  /** Told every message it reads (a caller that bounds its reads counts them). */
+  onRead?: (m: Doc<"messages">) => void,
 ): Promise<string | null> {
   const recorded = await ctx.db
     .query("runBubbles")
@@ -92,6 +94,7 @@ export async function linkedClientRunOf(
     .take(4);
   for (const r of recorded) {
     const m = await ctx.db.get(r.messageId);
+    if (m !== null) onRead?.(m);
     if (m !== null && m.chatId === chatId && m.transcriptRunId === runId && m.runId !== undefined && bubbleInScope(m, scope)) {
       return m.runId;
     }

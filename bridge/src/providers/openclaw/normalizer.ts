@@ -39,6 +39,7 @@ import {
   sanitizeText,
 } from "./sanitize.js";
 import { isGatewayInitiatedRunId } from "./run-families.js";
+import { gatewayAtLeast } from "../../compat.js";
 import { planPartFromPlanStream } from "../../core/plan-part.js";
 import {
   classifyFailureText,
@@ -96,6 +97,7 @@ import {
   childChatTerminalStatus,
   childLifecycleStatus,
 } from "./sub-agent-frames.js";
+import type { RowsMark } from "./row-ledger.js";
 import { isDefinitiveLifecycleError } from "./lifecycle-terminal.js";
 import {
   ApprovalGenerations,
@@ -517,6 +519,38 @@ function textFromMessage(message: Json): string {
   return textFromContent(message.text);
 }
 
+/** The first gateway that withdraws a recorded item from a run's live stream while the run
+ *  goes on (src/gateway/server-chat-transcript-publication.ts `retireTranscript`,
+ *  src/gateway/server-chat-buffer.ts `bufferVisibleText` at v2026.10.33). From it, a run's
+ *  stream — every delta's `message`, `chat.history`'s `inFlightRun.text`, a terminal's
+ *  display content — carries only the text its transcript has not recorded yet. */
+const RETIRES_RECORDED_TEXT_SINCE = "2026.10.33";
+
+/**
+ * QUEUE MODE: the connected gateway's live stream is the TAIL of the run's text, never its
+ * whole text (see above). The bubble's live text is then the stream exactly as given, and
+ * Convex shows the run's recorded rows before it (every live-text write says so: `tail`).
+ * Nothing is composed here: the Control UI keeps the same two carriers and replaces its
+ * stream on every `replace` (ui/src/pages/chat/chat-gateway.ts `replaceChatStream`).
+ * An unknown version says no: the bubble stays cumulative, as on every earlier gateway.
+ */
+export function liveTextIsTail(gatewayVersion: string | null): boolean {
+  return gatewayAtLeast(gatewayVersion, RETIRES_RECORDED_TEXT_SINCE) === true;
+}
+
+/** What a terminal's `message` shows in queue mode, as the Control UI reads it
+ *  (src/shared/assistant-display-content.ts `projectAssistantDisplayContent`): the display
+ *  tail when the gateway retired part of the run (`openclawDisplayContent`, set only then:
+ *  src/gateway/server-chat.ts `emitChatTerminal`), else its content. `complete`: the
+ *  run's whole text (`content`). */
+function terminalDisplay(message: Json): { text: string; retired: boolean; complete: string } {
+  const complete = textFromMessage(message);
+  if (isObject(message) && message.role === "assistant" && Array.isArray(message.openclawDisplayContent)) {
+    return { text: textFromContent(message.openclawDisplayContent), retired: true, complete };
+  }
+  return { text: complete, retired: false, complete };
+}
+
 /**
  * The text a durable transcript row SHOWS, extracted and sanitized exactly as the live
  * stream's (`textFromMessage` + `safeSanitizeText`): the projection (redesign phase 4)
@@ -655,6 +689,12 @@ interface SettledWindow extends ChatDedupMemory {
   earlier: string | null;
   /** The run's freshness mark (see `chatSeqFresh`), as the turn left it. */
   seqHigh: number | undefined;
+  /** QUEUE MODE: the last tail OFFERED to the bubble — ahead of `text` while its write is
+   *  unanswered; a terminal with nothing of its own states this one (codex 0.106.0 pass 12). */
+  offeredTail?: string;
+  /** QUEUE MODE: the turn was resumed and never read a tail of its own: `text` ("") is not
+   *  what the bubble holds (codex 0.106.0 pass 38). */
+  tailUnknown?: true;
 }
 
 /** A text offered to a settled bubble: `text` is what is written, `raw` what it was read
@@ -665,6 +705,11 @@ export interface SettledCompletion {
   raw: string;
   earlier: string | null;
   window: SettledWindow;
+  /** QUEUE MODE: the bubble's own text REPLACED by the gateway's tail (never an extension:
+   *  the gateway withdrew what its transcript recorded), with the repère of the frame that
+   *  carried it (run-manager.ts `feedPipeline`). */
+  tail?: true;
+  rows?: RowsMark;
 }
 
 export class Normalizer {
@@ -708,47 +753,33 @@ export class Normalizer {
    *  oldest first. */
   private readonly settledWindows = new Map<string, SettledWindow>();
   private static readonly MAX_SETTLED_WINDOWS = 16;
-  // --- THE LIVE STREAM EMPTIED (gateway 2026.10.33) ------------------------------------
-  //
-  // From 2026.10.33 the gateway withdraws from a run's chat buffer the text it has just
-  // recorded in the transcript (src/gateway/server-chat-transcript-publication.ts
-  // `retireTranscript`; src/gateway/server-chat-buffer.ts `retireBuffer`,
-  // `bufferVisibleText`): the delta that follows is `replace: true` and carries only the
-  // tail not recorded yet, usually nothing. The Control UI shows the recorded text from
-  // its durable row and the tail from the stream (ui/src/pages/chat/chat-gateway.ts,
-  // "ignoring it would keep already-saved text visible beside its durable row"). A live
-  // bubble here has ONE carrier, its live text — its rows make it only once its runs are
-  // over (convex/lib/bubbleProjection.ts) — so a withdrawal written as it arrives blanks
-  // an answer the reader is looking at until the terminal brings it back.
-  //
-  // On the wire that delta is the one a real retraction sends (a silent reply recognised
-  // late, src/gateway/server-chat.agent-events.test.ts "retracts a visible item replaced
-  // by NO_REPLY"). What tells them apart is the transcript, never the frame nor the
-  // gateway's version:
-  //  - a visible assistant row of the SAME run was recorded (`noteAssistantRowRecorded`):
-  //    the text changed carrier. The bubble keeps it (`recordedText`) and the stream's
-  //    later text is shown after it, as the gateway joins two items itself;
-  //  - nothing says so: the emptying stays the gateway's statement about the stream, held
-  //    here exactly as before — and it is WRITTEN with what replaces the text shown, the
-  //    run's next text or the turn's terminal, never on its own (`unshownEmptying`).
-  /** The text of the bubble its run's stream no longer carries because the transcript
-   *  holds it. A later text of that stream is shown after it (`withRecordedText`). */
-  private recordedText: { runId: string; text: string } | null = null;
-  /** A stream emptied with no row seen for it: `text` is what the bubble still shows,
-   *  while the text held here is already what the emptying leaves. Written by the next
-   *  write of the bubble (`applyVisible`) or by the terminal (`finalize`). */
-  private unshownEmptying: { runId: string; text: string } | null = null;
-  /** Runs with a visible assistant row recorded and no `chat` text read since: the
-   *  emptying that comes next for one of them is that row's (the gateway forces the flush
-   *  right after the recording). Any other text of the run ends it. */
-  private readonly recordedAhead = new Set<string>();
-  /** Per run, the highest transcript `seq` of a row already noted: the same row read
-   *  twice says nothing new. */
-  private readonly recordedRowSeq = new Map<string, number>();
   /** The frame being read is a `chat` terminal (`final`, `error`, `aborted`). */
   private frameChatTerminal = false;
+  /** The connected gateway's version (`setGatewayVersionSource`): the live-text mode
+   *  (`liveTextIsTail`). */
+  private gatewayVersion: () => string | null = () => null;
+  /** QUEUE MODE, a turn resumed on a bubble another process wrote (CU-22): what Convex
+   *  holds is not known here, so the turn's first live-text write replaces it whole. */
+  private tailUnknown = false;
+  /** QUEUE MODE: the turn's terminal said the gateway retired part of the run, and gave
+   *  its whole text (`terminalDisplay`). */
+  private terminalRetired: { complete: string } | null = null;
+  /** CUMULATIVE MODE (0.105.1's reading, kept as is): a rewrite to the empty text, held
+   *  unwritten — `text` is what the bubble still shows, while the text held here is
+   *  already empty. Written by what replaces the text shown, the run's next text
+   *  (`applyVisible`) or the terminal (`finalize`), never on its own: a recorded text and
+   *  a text taken back are the same frame, and an emptying written alone blanked the
+   *  answer until the terminal. Never set in queue mode, which writes every rewrite. */
+  private unshownEmptying: { text: string } | null = null;
   hasSnapshot: boolean;
+  /** QUEUE MODE: the repère source of the session's conversation socket (row-ledger.ts),
+   *  read at each `replace` and at the terminal. Null: no ledger (a test, an older gateway). */
+  rowsMarkSource: ((frame: object | null) => RowsMark | undefined) | null = null;
   hasVisibleToolText: boolean;
+  /** QUEUE MODE: the turn showed text the gateway then withdrew because its transcript
+   *  recorded it — the reply was delivered, though the live text is empty now (codex
+   *  0.106.0 pass 9: `hasRealContent` read the live text alone). */
+  private recordedContent = false;
   /** The `message`-tool calls whose text this turn's bubble already received. */
   private messageToolSends = new Set<string>();
   // Chat-frame dedup keys ALREADY seen this turn. A single scalar slot only
@@ -1039,6 +1070,7 @@ export class Normalizer {
     this.segmentLead = "";
     this.hasSnapshot = false;
     this.hasVisibleToolText = false;
+    this.recordedContent = false;
     this.seenDedupKeys = new Set();
     this.lastDedupKey = null;
     this.deliveryItemEnds = new Set();
@@ -1092,9 +1124,12 @@ export class Normalizer {
     this.segmentPrefix = null;
     this.chatSeqHigh.clear();
     this.textOrigin = null;
-    this.forgetEmptiedStream();
+    this.tailUnknown = false;
+    this.terminalRetired = null;
+    this.unshownEmptying = null;
     this.hasSnapshot = false;
     this.hasVisibleToolText = false;
+    this.recordedContent = false;
     this.messageToolSends.clear();
     this.widgetViewIds = new Map();
     this.toolWidgets = 0;
@@ -1172,74 +1207,73 @@ export class Normalizer {
    * STEER SPLIT (projection `on`): the turn's bubble settled at a steered input; what
    * the run writes from now on belongs to a new segment (TurnSink.splitSegment).
    */
-  splitSegment(): void {
+  splitSegment(): BridgeEvent[] {
+    this.hasSnapshot = false;
+    if (this.liveTextIsTail()) {
+      // QUEUE MODE: nothing of the stream is the settled segment's — what it showed is
+      // its rows, and the stream not recorded yet goes after the steer
+      // (ui/src/pages/chat/chat-thread-build.ts, "Unsaved answer text follows accepted
+      // steers at the run's live tail"). The new segment opens on the stream as it is,
+      // written whole.
+      if (this.text === "") return [];
+      return this.stamp(
+        [
+          {
+            type: EVENT_MESSAGE_SNAPSHOT,
+            text: this.safeSanitizeText(this.text.slice(0, liveStableLength(this.text))),
+            replace: true,
+            snapshotSource: "chat_delta_replace" satisfies SnapshotSource,
+          },
+        ],
+        null,
+      );
+    }
     // The prefix must stay the EXACT head of the cumulative buffer: a second cut keeps
     // the separators the first one stripped, or no later snapshot would match it.
     const lead = this.segmentPrefix !== null && this.text !== "" ? this.segmentLead : "";
     this.segmentPrefix = (this.segmentPrefix ?? "") + lead + this.text;
     this.segmentLead = "";
     this.text = "";
-    // The cut settled the bubble with the text held here: nothing is left to write for
-    // it, and what it kept of a recorded text is the settled segment's.
-    this.forgetEmptiedStream();
-    this.hasSnapshot = false;
-  }
-
-  /** Nothing of an emptied stream is left to decide (see `recordedText`). */
-  private forgetEmptiedStream(): void {
-    this.recordedText = null;
+    // The cut settled the bubble with the text held here: nothing is left to write for it.
     this.unshownEmptying = null;
-    this.recordedAhead.clear();
-    this.recordedRowSeq.clear();
+    return [];
   }
 
-  /**
-   * The transcript recorded a VISIBLE assistant row of a run (`session.message`): under
-   * every name the run is known by (`runIds`), at transcript position `seq`.
-   *
-   * It is the fact that makes an emptying of that run's stream a change of carrier (see
-   * `recordedText`). The two arrive on two sockets, in either order (bench 2026-11-24 on
-   * 2026.10.33: the row first in 168 of 190 emptyings, up to 2 ms after the delta in the
-   * others), so the row either settles the emptying already read or waits for the next
-   * one. Only for a run of the open turn that writes its own bubble.
-   */
-  noteAssistantRowRecorded(runIds: readonly string[], seq: number): void {
-    const own = runIds.filter((id) => this.ownRunIds.has(id) && !this.adoptedRunIds.has(id));
-    if (own.length === 0) return;
-    if (own.every((id) => (this.recordedRowSeq.get(id) ?? -1) >= seq)) return;
-    for (const id of own) this.recordedRowSeq.set(id, seq);
-    const unshown = this.unshownEmptying;
-    if (unshown !== null && own.includes(unshown.runId)) {
-      // The text was never taken off the screen: it is the bubble's again, under the
-      // transcript's authority.
-      this.text = unshown.text;
-      this.recordedText = { runId: unshown.runId, text: unshown.text };
-      this.unshownEmptying = null;
-      return;
-    }
-    for (const id of own) this.recordedAhead.add(id);
-  }
-
-  /**
-   * A run's live stream text, after what the bubble keeps of that run's recorded text.
-   *
-   * The boundary is the gateway's own between two items (src/gateway/
-   * agent-event-assistant-text.ts `mergeAssistantText`, `boundaryNewlines`: padded to a
-   * blank line), which is what its terminal carries for the same texts
-   * (src/gateway/server-chat.wire.test.ts, "replaces committed live text and preserves an
-   * indented tail": `Saved.\n\n${tail} More.`).
-   */
-  private withRecordedText(streamText: string): string {
-    const recorded = this.recordedText;
-    if (recorded === null || recorded.runId !== this.frameRunId) return streamText;
-    if (recorded.text === "" || streamText === "") return streamText;
-    const pad = recorded.text.endsWith("\n\n") ? "" : recorded.text.endsWith("\n") ? "\n" : "\n\n";
-    return recorded.text + pad + streamText;
-  }
-
-  /** The CURRENT segment's whole visible text (what a cut settles it with). */
+  /** The CURRENT segment's whole visible text (what a cut settles it with). Empty in
+   *  queue mode: the settled segment shows its rows. */
   get currentSegmentText(): string {
-    return this.text;
+    return this.liveTextIsTail() ? "" : this.text;
+  }
+
+  /** Where the gateway's version is read from (the connection's handshake). */
+  setGatewayVersionSource(source: () => string | null): void {
+    this.gatewayVersion = source;
+  }
+
+  /** QUEUE MODE (`liveTextIsTail`) for the connected gateway. */
+  liveTextIsTail(): boolean {
+    return liveTextIsTail(this.gatewayVersion());
+  }
+
+  /** QUEUE MODE, CU-22: the turn resumes a bubble whose live text this process never
+   *  wrote. Its first write is a declared replacement of whatever Convex holds — the
+   *  stream it carries is the tail (`chat.history` `inFlightRun.text` is too:
+   *  src/gateway/chat-inflight-snapshot.ts `projectInFlightRunSnapshot`). */
+  noteResumedTail(): void {
+    if (this.liveTextIsTail()) this.tailUnknown = true;
+  }
+
+  /** The events a producer hands out: received at `now`, and in queue mode every
+   *  live-text write marked `tail` — Convex reads a write without it as cumulative. */
+  private stamp(events: BridgeEvent[], now: number | null): BridgeEvent[] {
+    if (this.liveTextIsTail()) {
+      for (const e of events) {
+        if (e.type === EVENT_MESSAGE_DELTA || e.type === EVENT_MESSAGE_SNAPSHOT || e.type === EVENT_MESSAGE_FINAL) {
+          e.tail = true;
+        }
+      }
+    }
+    return now === null ? events : stampReceived(events, now);
   }
 
   /** The text of the earlier segments of the current run (null: never cut). */
@@ -1255,7 +1289,8 @@ export class Normalizer {
    * this prefix is matched whitespace-insensitively (stripSegmentPrefix).
    */
   restoreSegmentPrefix(prefix: string): void {
-    if (prefix.trim() === "") return;
+    // Queue mode: the stream never carries the earlier segments.
+    if (prefix.trim() === "" || this.liveTextIsTail()) return;
     this.segmentPrefix = prefix;
     this.segmentLead = "";
   }
@@ -1312,7 +1347,7 @@ export class Normalizer {
     // reported a generic `gateway_error` for an end we had just identified.
     errorKind: string | null = null,
   ): BridgeEvent[] {
-    return stampReceived(
+    return this.stamp(
       this.finalize(now, status, error, errorKind, cause),
       now,
     );
@@ -1320,7 +1355,7 @@ export class Normalizer {
 
   /** Finalize the active turn as failed after a per-message upstream error. */
   failTurn(now: number, message: string): BridgeEvent[] {
-    return stampReceived(this.failTurnAt(now, message), now);
+    return this.stamp(this.failTurnAt(now, message), now);
   }
 
   private failTurnAt(now: number, message: string): BridgeEvent[] {
@@ -1340,7 +1375,7 @@ export class Normalizer {
 
   /** Resolve expired deadlines. Guarantees an armed wait always finalizes. */
   tick(now: number): BridgeEvent[] {
-    return stampReceived(this.tickAt(now), now);
+    return this.stamp(this.tickAt(now), now);
   }
 
   private tickAt(now: number): BridgeEvent[] {
@@ -1444,8 +1479,17 @@ export class Normalizer {
    *  core/events.ts `stampReceived`) — including a replayed announce frame,
    *  which the run manager re-feeds with its original `now`. */
   feed(frame: Json, now: number): BridgeEvent[] {
-    return stampReceived(this.feedFrame(frame, now), now);
+    // The frame being read names the repère its writes carry (`rowsMark`): held for this
+    // SYNCHRONOUS read only, so no other read can interleave (codex 0.106.0 pass 3).
+    const outer = this.readingFrame;
+    this.readingFrame = isObject(frame) ? frame : null;
+    try {
+      return this.stamp(this.feedFrame(frame, now), now);
+    } finally {
+      this.readingFrame = outer;
+    }
   }
+  private readingFrame: object | null = null;
 
   private feedFrame(frame: Json, now: number): BridgeEvent[] {
     if (!isObject(frame)) {
@@ -2040,12 +2084,20 @@ export class Normalizer {
     if (isFinal && isString(payload.stopReason)) {
       this.diagStopReason = bucketStopReason(payload.stopReason);
     }
-    const streamText = textFromMessage(message);
-    this.collectShortcodeWidgets(streamText, events);
-    // A terminal carries the run's COMPLETE text whatever the stream withdrew
-    // (src/gateway/server-chat.ts `emitChatTerminal`: `content` is the whole buffer, the
-    // tail goes in `openclawDisplayContent`); a delta carries the stream's.
-    const snapshotText = isFinal ? streamText : this.withRecordedText(streamText);
+    const snapshotText = textFromMessage(message);
+    this.collectShortcodeWidgets(snapshotText, events);
+    if (this.liveTextIsTail()) {
+      const from = events.length;
+      this.applyTailChat(payload, message, deltaText, isFinal, now, events);
+      // The repère of this frame (row-ledger.ts): the rows recorded before a `replace`.
+      const mark = this.rowsMark();
+      if (mark !== undefined) {
+        for (const e of events.slice(from)) {
+          if (e.type === EVENT_MESSAGE_SNAPSHOT && e.replace === true) e.rows = mark;
+        }
+      }
+      return;
+    }
     // `replace` on a delta: the gateway REWROTE the live text instead of extending it
     // (src/gateway/server-chat-state.ts `takeBufferDelta`; every command snapshot,
     // src/gateway/server-methods/chat-broadcast.ts `broadcastChatFrame`), and such a
@@ -2063,9 +2115,6 @@ export class Normalizer {
       this.chatFrameIsFresh() &&
       (rewrite || (snapshotText.length < this.text.length && this.chatRewriteInOrder()));
     if (snapshotText) {
-      // The run's stream moved on: a row recorded before this text is not what an
-      // emptying read later would be about.
-      this.recordedAhead.delete(this.frameRunId);
       // BEHIND, not different: an unmarked text the bubble already starts with is an
       // older view of it (a late copy, a re-read that lost the race). Nothing to write —
       // sent, it would be a shrink Convex refuses. (The gateway marks a real cut back to
@@ -2087,17 +2136,13 @@ export class Normalizer {
         events,
         isFinal ? "chat_final" : rewrite ? "chat_delta_replace" : "chat_delta",
         mayShrink,
-        // Built from the text held here: not the gateway's cumulative one.
-        snapshotText !== streamText,
       );
       return;
     }
-    // THE STREAM EMPTIED: a rewrite to the empty text. Either the gateway recorded the
-    // text and withdrew it from the stream (2026.10.33, `retireTranscript`), or it took
-    // it back (a silent reply recognised late, an errored message withdrawn —
-    // `flushBufferedChatDeltaIfNeeded`, `emitChatDelta` with an emptied buffer). The
-    // Control UI clears its stream in both cases and shows what the transcript holds;
-    // see `recordedText` for what the bubble does.
+    // THE STREAM EMPTIED: a rewrite to the empty text (a silent reply recognised late, an
+    // errored message withdrawn — `flushBufferedChatDeltaIfNeeded`, `emitChatDelta` with
+    // an emptied buffer). The Control UI clears its stream; the text held here is emptied
+    // too, and the bubble is told by what replaces its text (`unshownEmptying`).
     if (
       rewrite &&
       mayShrink &&
@@ -2106,23 +2151,10 @@ export class Normalizer {
       !this.finalized &&
       this.text !== ""
     ) {
-      const run = this.frameRunId;
-      const shown = this.text;
-      // What the bubble keeps of this run whatever this emptying is.
-      const kept = this.recordedText?.runId === run ? this.recordedText.text : "";
-      if (kept === shown) return;
       this.hasSnapshot = false;
       this.noteTextOrigin(true);
-      if (this.recordedAhead.delete(run)) {
-        // RECORDED: the transcript holds a visible row of this run. Nothing is written —
-        // the text is where it was, under another authority.
-        this.recordedText = { runId: run, text: shown };
-        return;
-      }
-      // NOT KNOWN TO BE RECORDED: the stream is empty, and so is the text held here, as
-      // it always was. The bubble is told by what replaces its text, not before.
-      this.text = kept;
-      this.unshownEmptying = { runId: run, text: shown };
+      this.unshownEmptying = { text: this.text };
+      this.text = "";
       return;
     }
     if (isString(deltaText) && deltaText) {
@@ -2145,6 +2177,92 @@ export class Normalizer {
     // for nothing here.
     if (isFinal && !this.finalized) {
       this.finalizeSuccess(now, "gateway_final", events);
+    }
+  }
+
+  /**
+   * QUEUE MODE (`liveTextIsTail`): a `delta` or `final` of the run, its text written as the
+   * stream gives it — the Control UI's `chatStream` (ui/src/pages/chat/chat-gateway.ts:442-457).
+   * Nothing is added to it and nothing is cut from it: the text the gateway retired is in
+   * the transcript, and Convex shows the rows before the stream. A `replace` replaces the
+   * text whatever it carries, the empty text included ("ignoring it would keep
+   * already-saved text visible beside its durable row", ibid.).
+   */
+  /** The repère of the frame being read (row-ledger.ts), in queue mode only. */
+  private rowsMark(): RowsMark | undefined {
+    return this.liveTextIsTail() ? (this.rowsMarkSource?.(this.readingFrame) ?? undefined) : undefined;
+  }
+
+  private applyTailChat(
+    payload: JsonObject,
+    message: Json,
+    deltaText: Json,
+    isFinal: boolean,
+    now: number,
+    events: BridgeEvent[],
+  ): void {
+    if (this.finalized) return;
+    if (isFinal) {
+      // The terminal states the tail itself, so it also covers a replacement this side
+      // never received (a frame the gateway dropped for a slow socket, `dropIfSlow`:
+      // src/gateway/server-chat.ts:645-648). Without a message, the bubble keeps the
+      // stream as last given, as the Control UI materializes it
+      // (ui/src/pages/chat/chat-gateway.ts:458-468); a silent reply is the sink's.
+      if (isObject(message)) {
+        const shown = terminalDisplay(message);
+        if (shown.retired) this.terminalRetired = { complete: shown.complete };
+        this.text = shown.text;
+        this.tailUnknown = false;
+      }
+      this.finalizeSuccess(now, "gateway_final", events);
+      return;
+    }
+    // A frame older than the text shown is a copy (another socket), never the stream now.
+    // The same position is not older: a rewrite is numbered with the seq of the run's last
+    // `agent` event (src/gateway/server-chat-transcript-publication.ts:228), and a re-read
+    // of `inFlightRun` carries none (openclaw-client.ts `onLiveTextGap`).
+    const high = this.chatSeqHigh.get(this.frameRunId);
+    if (this.frameRunSeq !== null && high !== undefined && this.frameRunSeq < high) return;
+    const rewrite = payload.replace === true;
+    // Never for an adopted run: what it would shorten may be another run's text.
+    const replaces = !this.frameRunAdopted && (rewrite || this.tailUnknown);
+    if (isObject(message)) {
+      const text = textFromMessage(message);
+      if (text === "") {
+        if (!replaces) return;
+        this.tailUnknown = false;
+        // Withdrawn BECAUSE recorded: the repère names a recorded text row of the turn (a
+        // late `NO_REPLY` retraction names none, and stays what it was).
+        if (rewrite && this.text.trim() !== "" && (this.rowsMark()?.needed.length ?? 0) > 0) this.recordedContent = true;
+        this.text = "";
+        this.hasSnapshot = false;
+        this.noteTextOrigin(true);
+        events.push({
+          type: EVENT_MESSAGE_SNAPSHOT,
+          text: "",
+          replace: true,
+          snapshotSource: "chat_delta_replace" satisfies SnapshotSource,
+        });
+        return;
+      }
+      // BEHIND, as in cumulative mode: an unmarked text the bubble already starts with is
+      // an older view of it.
+      if (!replaces && text.length < this.text.length && this.text.startsWith(text)) return;
+      const shrinks =
+        replaces ||
+        (!this.frameRunAdopted && text.length < this.text.length && this.chatRewriteInOrder());
+      this.tailUnknown = false;
+      this.applyVisible(text, true, false, now, events, rewrite ? "chat_delta_replace" : "chat_delta", shrinks, true);
+      return;
+    }
+    if (isString(deltaText) && deltaText) {
+      if (rewrite) {
+        this.tailUnknown = false;
+        this.applyVisible(deltaText, true, false, now, events, "chat_delta_replace", true, true);
+        this.hasSnapshot = false;
+        return;
+      }
+      this.applyVisible(deltaText, false, false, now, events, null);
     }
   }
 
@@ -2309,12 +2427,26 @@ export class Normalizer {
     events: BridgeEvent[],
   ): void {
     const text = this.terminalMessageText(message, errorMessage);
+    if (this.liveTextIsTail()) {
+      // QUEUE MODE: the tail the terminal states is the bubble's text, the empty one of a
+      // run the gateway retired whole included (it covers a replacement never received).
+      if (this.finalized || !isObject(message)) return;
+      const shown = terminalDisplay(message);
+      if (shown.retired) this.terminalRetired = { complete: shown.complete };
+      if (shown.retired && shown.complete.trim() !== "") this.recordedContent = true;
+      if (text !== "" || shown.retired) {
+        this.text = text;
+        this.tailUnknown = false;
+      }
+      return;
+    }
     if (text) this.applyVisible(text, true, false, now, events, "chat_final");
   }
 
-  /** The answer text of a terminal's `message` — empty when it only restates the error. */
+  /** The answer text of a terminal's `message` — empty when it only restates the error.
+   *  In queue mode, its tail (`terminalDisplay`). */
   private terminalMessageText(message: Json, errorMessage: string | null): string {
-    const text = textFromMessage(message);
+    const text = this.liveTextIsTail() ? terminalDisplay(message).text : textFromMessage(message);
     if (!text || errorMessage === null) return text;
     const plain = (t: string): string =>
       t.replace(/^⚠️\s*/u, "").replace(/^Error:\s*/iu, "").replace(/\s+/gu, " ").trim();
@@ -2363,7 +2495,12 @@ export class Normalizer {
     if (!terminal && !(state === "delta" && window.deltas)) return null;
     if (Normalizer.chatFrameRepeats(payload, window)) return null;
     const seq = Number.isSafeInteger(payload.seq) ? (payload.seq as number) : null;
-    if (!Normalizer.chatSeqFresh(seq, window.seqHigh, terminal)) return null;
+    // QUEUE MODE: a withdrawal reuses the run's last agent seq (src/gateway/server-chat-
+    // transcript-publication.ts:228 at v2026.10.33), so a `replace` at the same position is
+    // fresh, as on the open turn's path (`applyTailChat`) — a copy of it is a repeat above
+    // (codex 0.106.0 pass 14).
+    const inclusive = terminal || (this.liveTextIsTail() && payload.replace === true);
+    if (!Normalizer.chatSeqFresh(seq, window.seqHigh, inclusive)) return null;
     window.seqHigh = seq as number;
     let text = "";
     if (terminal) {
@@ -2377,6 +2514,41 @@ export class Normalizer {
       }
     } else {
       text = textFromMessage(payload.message);
+    }
+    if (this.liveTextIsTail()) {
+      // QUEUE MODE (codex 0.106.0 pass 9): the frame states the run's TAIL — a delta its
+      // stream as it is now, a terminal its display (empty: the gateway retired it whole).
+      // It REPLACES the bubble's own text, with the repère the caller reads off the frame;
+      // an extension rule would refuse it, and the last text never recorded was lost.
+      if (/^\s*(?:NO_REPLY|HEARTBEAT_OK)\s*$/.test(text)) return null;
+      if (terminal) {
+        // The terminal ends the window: it always states the queue, with its repère — the
+        // rows recorded since show only once a write moves the bubble's mark (codex 0.106.0
+        // pass 11). A display that retired part of the run is that queue, the empty one
+        // included (the text held back at the close is in a row then); a terminal with no
+        // displayable text and nothing retired says nothing of it, and the bubble gets the
+        // text held back at its close (pass 10), else keeps its own.
+        const retired = isObject(payload.message) && terminalDisplay(payload.message).retired;
+        // Nothing stated, nothing known: a resumed bubble's text is not replaced by "" (pass 38).
+        if (!retired && text === "" && window.held === null && window.offeredTail === undefined && window.tailUnknown === true) {
+          return null;
+        }
+        const queue = retired || text !== "" ? text : (window.held ?? window.offeredTail ?? window.text);
+        window.held = null;
+        window.offeredTail = queue;
+        return { ...this.completionOf(window, queue), tail: true };
+      }
+      // The stream as it is now: the text held back at the close is no longer the queue,
+      // whether or not this one differs from the last offered (codex 0.106.0 pass 13).
+      if (text !== "") window.tailUnknown = undefined;
+      if (text === (window.offeredTail ?? window.text)) {
+        window.held = null;
+        window.offeredTail = text;
+        return null;
+      }
+      window.held = null;
+      window.offeredTail = text;
+      return { ...this.completionOf(window, text), tail: true };
     }
     text = stripLeadingSegments(text, window.segmentPrefix).text;
     const held = window.held;
@@ -2426,7 +2598,8 @@ export class Normalizer {
   /** Convex took a completion: only an ACCEPTED text moves what the bubble is known to
    *  hold, so what a failed or refused write did not land can still be offered. */
   noteCompletionWritten(offer: SettledCompletion): void {
-    if (offer.raw.length > offer.window.text.length) offer.window.text = offer.raw;
+    // A queue-mode completion replaces the text (`tail`): what the bubble holds now.
+    if (offer.tail === true || offer.raw.length > offer.window.text.length) offer.window.text = offer.raw;
   }
 
   private completionOf(window: SettledWindow, raw: string): SettledCompletion {
@@ -2905,8 +3078,12 @@ export class Normalizer {
           // refused, and the send stayed unseen until the turn closed. The run's own
           // text remains the chat stream's to state (`handleChat`).
           const repeated = toolCallId !== undefined && this.messageToolSends.has(toolCallId);
-          if (!repeated) {
-            if (toolCallId !== undefined) this.messageToolSends.add(toolCallId);
+          // QUEUE MODE: the send is shown by its own transcript row (a delivery mirror,
+          // which Convex shows at once — it retires nothing from the stream), as the
+          // Control UI shows it; the gateway's stream never carries it. Added to the live
+          // text too, it showed twice and was stored twice (codex 0.106.0 pass 7).
+          if (!repeated && toolCallId !== undefined) this.messageToolSends.add(toolCallId);
+          if (!repeated && !this.liveTextIsTail()) {
             const shown = this.text;
             this.applyVisible(
               shown === "" ? visible : `${shown}\n\n${visible}`,
@@ -3400,7 +3577,7 @@ export class Normalizer {
     } else if (this.approvalAliases.has(approvalId)) {
       this.rearmApprovalWait(now);
     }
-    return stampReceived(events, now);
+    return this.stamp(events, now);
   }
 
   /**
@@ -3485,7 +3662,7 @@ export class Normalizer {
     if (this.finalized || !this.approvalAliases.has(approvalId)) return [];
     const events: BridgeEvent[] = [];
     this.releaseApproval([approvalId], now, events, decided);
-    return stampReceived(events, now);
+    return this.stamp(events, now);
   }
 
   /** Approvals already decided (answered, denied, expired), by IDENTITY — each alias with
@@ -3553,7 +3730,7 @@ export class Normalizer {
     // Several questions: the turn waits for the LAST deadline among them.
     this.arm("question_wait", current !== undefined && current > until ? current : until);
     this.arm("human_beat", now + HUMAN_WAIT_BEAT);
-    return stampReceived([{ type: EVENT_TURN_PHASE, phase: "awaiting_input" }], now);
+    return this.stamp([{ type: EVENT_TURN_PHASE, phase: "awaiting_input" }], now);
   }
 
   /** The question was answered, cancelled or expired (the gateway's own verdict). */
@@ -3563,11 +3740,11 @@ export class Normalizer {
     this.clearWait("question_wait");
     if (!this.approvalPending()) this.clearWait("human_beat");
     if (this.approvalPending()) {
-      return stampReceived([{ type: EVENT_TURN_PHASE, phase: "awaiting_approval" }], now);
+      return this.stamp([{ type: EVENT_TURN_PHASE, phase: "awaiting_approval" }], now);
     }
     this.armRecv(now);
     this.rearmFinishingIfReleased();
-    return stampReceived([{ type: EVENT_TURN_PHASE, phase: "generating" }], now);
+    return this.stamp([{ type: EVENT_TURN_PHASE, phase: "generating" }], now);
   }
 
   /** Is a question of this turn still waiting on a human? */
@@ -3982,8 +4159,8 @@ export class Normalizer {
       candidate = this.stripSegmentPrefix(candidate);
     }
     // The stream was emptied and the bubble not told (`unshownEmptying`): this write is
-    // what replaces the text it still shows, so it carries the emptying's own declaration
-    // — whatever its length, and whole (an append would land on the text still shown).
+    // what replaces the text it still shows, so it carries the emptying's declaration —
+    // whatever its length, and whole (an append would land on the text still shown).
     const replacesShown = this.unshownEmptying !== null;
     if (replacesShown) authorizedShrink = true;
     let emitted: string;
@@ -4218,6 +4395,9 @@ export class Normalizer {
         seqHigh: this.chatSeqHigh.get(run),
         seenDedupKeys: this.seenDedupKeys,
         lastDedupKey: this.lastDedupKey,
+        // QUEUE MODE, a resumed turn: what the bubble holds is not this process's to know
+        // (`tailUnknown`) — a terminal that states nothing never replaces it with "".
+        ...(this.liveTextIsTail() && this.tailUnknown ? { tailUnknown: true } : {}),
       });
       while (this.settledWindows.size > Normalizer.MAX_SETTLED_WINDOWS) {
         this.settledWindows.delete(this.settledWindows.keys().next().value as string);
@@ -4252,6 +4432,16 @@ export class Normalizer {
       // Foreign-run frames refused this turn, by reason. The exposure was never
       // measured; this counter IS the measurement (G-12).
       foreignRunRejections: Object.fromEntries(this.foreignRunRejections),
+      // QUEUE MODE: the gateway retired part of the run — `text` is the tail, the rows
+      // hold the rest — and the run's whole text, for a bubble no row will ever complete.
+      // QUEUE MODE, a resumed turn (`tailUnknown`) whose terminal stated no tail and which
+      // wrote nothing since: the text held here is not the bubble's — Convex keeps its own.
+      ...(this.liveTextIsTail() && this.tailUnknown ? { keepText: true } : {}),
+      ...(this.terminalRetired !== null
+        ? { retired: true, complete: this.safeSanitizeText(this.terminalRetired.complete) }
+        : {}),
+      // …and the repère the terminal is read with (row-ledger.ts).
+      ...(this.liveTextIsTail() && this.rowsMark() !== undefined ? { rows: this.rowsMark() } : {}),
     };
     const statusEvent: BridgeEvent = {
       type: EVENT_RUN_STATUS,
@@ -4366,8 +4556,8 @@ export class Normalizer {
         replace: true,
         snapshotSource: "chat_delta_replace" satisfies SnapshotSource,
       });
+      this.unshownEmptying = null;
     }
-    this.forgetEmptiedStream();
     // The agent ran native media generation this turn but delivered NO media
     // (no MEDIA:/mediaUrls/outbound path) -> emit a content-free diagnostic so the
     // gap (agent omitted the delivery directive) is visible to the #7 loop.
@@ -4393,9 +4583,10 @@ export class Normalizer {
     this.chatSeqHigh.clear();
     this.textOrigin = null;
     // The caller clears the bubble itself, and the replay is another attempt's stream.
-    this.forgetEmptiedStream();
+    this.unshownEmptying = null;
     this.hasSnapshot = false;
     this.hasVisibleToolText = false;
+    this.recordedContent = false;
     this.messageToolSends.clear();
     // The replay re-emits its widgets; Convex keeps one part per view per message.
     this.widgetViewIds = new Map();
@@ -4483,7 +4674,7 @@ export class Normalizer {
   private hasRealContent(): boolean {
     return Boolean(
       // The run's text is its text — no prose rule weighs it.
-      this.hasVisibleToolText || this.text,
+      this.hasVisibleToolText || this.text || this.recordedContent,
     );
   }
 

@@ -304,31 +304,34 @@ describe("phase 2: the session-events connection (design §6.2)", () => {
     expect(h.applies.some((a) => a.kind === "live" && a.rows.some((r) => r.entryId === "u9"))).toBe(true);
   });
 
-  // 2026.10.33 withdraws from the live stream the text it has just recorded: the run
-  // manager is told of the recording (retired-live-text.test.ts reads what it does with it).
-  it("a visible assistant row on the events socket is handed to the run manager as recorded", async () => {
+  // A steer cut waits for the rows received before the steer's own row (queue mode,
+  // run-manager `onUserRow`): the reconciler hands the promise over with the row.
+  it("a user row received on the events socket reaches the run manager with the rows before it", async () => {
     const h = await harness("2026.10.33");
     await performSend(h.session, body(), h.writer, null, null);
     await settle(h.session);
-    const noted = vi.spyOn(h.session.runManager, "onAssistantRow");
+    const steered = vi.spyOn(h.session.runManager, "onUserRow");
     const ev = h.eventSockets()[0]!.gw;
     ev.emit(
       sessionMessage({
         role: "assistant",
-        content: [{ type: "toolCall", id: "t1", name: "exec", arguments: {} }],
+        content: [{ type: "text", text: "avant" }],
         __openclaw: { id: "a6", seq: 6, runId: "webchat-x" },
       }),
     );
     ev.emit(
       sessionMessage({
-        role: "assistant",
-        content: [{ type: "text", text: "salut" }],
-        __openclaw: { id: "a7", seq: 7, runId: "webchat-x" },
+        role: "user",
+        content: "suite",
+        __openclaw: { id: "u7", seq: 7, idempotencyKey: "webchat-y:user", steerTargetRunId: "webchat-x" },
       }),
     );
     await sleep(20);
     await settle(h.session);
-    expect(noted.mock.calls.map(([row]) => [row.runId, row.seq])).toEqual([["webchat-x", 7]]);
+    const live = steered.mock.calls.find(([row]) => (row as { entryId?: string }).entryId === "u7");
+    expect(live).toBeDefined();
+    expect(live![1]).toBeInstanceOf(Promise);
+    await expect(live![1]).resolves.toBeUndefined();
   });
 
   // One run, two names, the link stated after the bubble opened (run-manager `linkLate`):

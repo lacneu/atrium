@@ -1,0 +1,1958 @@
+{
+ "_about": "Hand-built cumulative chat sequences (no transcript rows) and the events the 0.105.1 normalizer (commit 075c4b23) produced for each step, generated once by running that release's bridge/src/providers/openclaw/normalizer.ts. A gateway before 2026.10.33, or of unknown version, must read them identically (retired-live-text.test.ts). `openclaw.frame` passthrough events are left out.",
+ "sequences": {
+  "withdrawn then another text": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "delta",
+       "deltaText": "Another answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "Another answer."
+         }
+        ]
+       }
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "Another answer.",
+       "replace": true,
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": "Another answer."
+    }
+   ]
+  },
+  "withdrawn then the final": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "final",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ],
+        "openclawDisplayContent": []
+       }
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "replace": true,
+       "snapshotSource": "chat_final",
+       "recvAt": 1000.03
+      },
+      {
+       "type": "message.final",
+       "text": "The first answer.",
+       "diagnosticStopReason": null,
+       "diagnosticTimeoutPhase": null,
+       "diagnosticProviderStarted": null,
+       "diagnosticAborted": false,
+       "gatewayYielded": false,
+       "diagnosticUsage": null,
+       "diagnosticOutputTokens": null,
+       "diagnosticFinalizeCause": "gateway_final",
+       "mediaGeneratedUndelivered": false,
+       "observedChildKeys": [],
+       "observedChildKeysTruncated": false,
+       "msgtoolArgsUnreadable": 0,
+       "foreignRunRejections": {},
+       "recvAt": 1000.03
+      },
+      {
+       "type": "run.status",
+       "status": "final",
+       "runId": "webchat-run-1",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": "The first answer."
+    }
+   ]
+  },
+  "withdrawn then a final without message": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "final"
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "",
+       "replace": true,
+       "snapshotSource": "chat_delta_replace",
+       "recvAt": 1000.03
+      },
+      {
+       "type": "message.final",
+       "text": "",
+       "diagnosticStopReason": null,
+       "diagnosticTimeoutPhase": null,
+       "diagnosticProviderStarted": null,
+       "diagnosticAborted": false,
+       "gatewayYielded": false,
+       "diagnosticUsage": null,
+       "diagnosticOutputTokens": null,
+       "diagnosticFinalizeCause": "gateway_final",
+       "mediaGeneratedUndelivered": false,
+       "observedChildKeys": [],
+       "observedChildKeysTruncated": false,
+       "msgtoolArgsUnreadable": 0,
+       "foreignRunRejections": {},
+       "recvAt": 1000.03
+      },
+      {
+       "type": "run.status",
+       "status": "final",
+       "runId": "webchat-run-1",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": ""
+    }
+   ]
+  },
+  "withdrawn then an append": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "delta",
+       "deltaText": " more"
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": " more",
+       "replace": true,
+       "snapshotSource": "chat_delta_replace",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": " more"
+    }
+   ]
+  },
+  "withdrawn then a deltaText replace": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "delta",
+       "deltaText": "C",
+       "replace": true
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "C",
+       "replace": true,
+       "snapshotSource": "chat_delta_replace",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": "C"
+    }
+   ]
+  },
+  "withdrawn twice then another text": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 4,
+       "state": "delta",
+       "deltaText": "Another answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "Another answer."
+         }
+        ]
+       }
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "Another answer.",
+       "replace": true,
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.04
+      }
+     ],
+     "text": "Another answer."
+    }
+   ]
+  },
+  "a stale withdrawal": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 5,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 4,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 6,
+       "state": "delta",
+       "deltaText": "The first answer. More.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer. More."
+         }
+        ]
+       }
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": "The first answer."
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer. More.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": "The first answer. More."
+    }
+   ]
+  },
+  "a withdrawal with nothing shown": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "Another answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "Another answer."
+         }
+        ]
+       }
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "Another answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.02
+      }
+     ],
+     "text": "Another answer."
+    }
+   ]
+  },
+  "a shorter rewrite": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "The first",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first"
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "final",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first"
+         }
+        ],
+        "openclawDisplayContent": []
+       }
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first",
+       "replace": true,
+       "snapshotSource": "chat_delta_replace",
+       "recvAt": 1000.02
+      }
+     ],
+     "text": "The first"
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first",
+       "snapshotSource": "chat_final",
+       "recvAt": 1000.03
+      },
+      {
+       "type": "message.final",
+       "text": "The first",
+       "diagnosticStopReason": null,
+       "diagnosticTimeoutPhase": null,
+       "diagnosticProviderStarted": null,
+       "diagnosticAborted": false,
+       "gatewayYielded": false,
+       "diagnosticUsage": null,
+       "diagnosticOutputTokens": null,
+       "diagnosticFinalizeCause": "gateway_final",
+       "mediaGeneratedUndelivered": false,
+       "observedChildKeys": [],
+       "observedChildKeysTruncated": false,
+       "msgtoolArgsUnreadable": 0,
+       "foreignRunRejections": {},
+       "recvAt": 1000.03
+      },
+      {
+       "type": "run.status",
+       "status": "final",
+       "runId": "webchat-run-1",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": "The first"
+    }
+   ]
+  },
+  "withdrawn then aborted with a message": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "aborted",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ],
+        "openclawDisplayContent": []
+       }
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "replace": true,
+       "snapshotSource": "chat_final",
+       "recvAt": 1000.03
+      },
+      {
+       "type": "message.final",
+       "text": "The first answer.",
+       "diagnosticStopReason": null,
+       "diagnosticTimeoutPhase": null,
+       "diagnosticProviderStarted": null,
+       "diagnosticAborted": false,
+       "gatewayYielded": false,
+       "diagnosticUsage": null,
+       "diagnosticOutputTokens": null,
+       "diagnosticFinalizeCause": "gateway_abort",
+       "mediaGeneratedUndelivered": false,
+       "observedChildKeys": [],
+       "observedChildKeysTruncated": false,
+       "msgtoolArgsUnreadable": 0,
+       "foreignRunRejections": {},
+       "recvAt": 1000.03
+      },
+      {
+       "type": "run.status",
+       "status": "aborted",
+       "runId": "webchat-run-1",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": "The first answer."
+    }
+   ]
+  },
+  "withdrawn then aborted without a message": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "aborted"
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "",
+       "replace": true,
+       "snapshotSource": "chat_delta_replace",
+       "recvAt": 1000.03
+      },
+      {
+       "type": "message.final",
+       "text": "",
+       "diagnosticStopReason": null,
+       "diagnosticTimeoutPhase": null,
+       "diagnosticProviderStarted": null,
+       "diagnosticAborted": false,
+       "gatewayYielded": false,
+       "diagnosticUsage": null,
+       "diagnosticOutputTokens": null,
+       "diagnosticFinalizeCause": "gateway_abort",
+       "mediaGeneratedUndelivered": false,
+       "observedChildKeys": [],
+       "observedChildKeysTruncated": false,
+       "msgtoolArgsUnreadable": 0,
+       "foreignRunRejections": {},
+       "recvAt": 1000.03
+      },
+      {
+       "type": "run.status",
+       "status": "aborted",
+       "runId": "webchat-run-1",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": ""
+    }
+   ]
+  },
+  "withdrawn then an error": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "error",
+       "errorMessage": "boom"
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "",
+       "replace": true,
+       "snapshotSource": "chat_delta_replace",
+       "recvAt": 1000.03
+      },
+      {
+       "type": "message.final",
+       "text": "",
+       "diagnosticStopReason": null,
+       "diagnosticTimeoutPhase": null,
+       "diagnosticProviderStarted": null,
+       "diagnosticAborted": false,
+       "gatewayYielded": false,
+       "diagnosticUsage": null,
+       "diagnosticOutputTokens": null,
+       "diagnosticFinalizeCause": "gateway_error",
+       "mediaGeneratedUndelivered": false,
+       "observedChildKeys": [],
+       "observedChildKeysTruncated": false,
+       "msgtoolArgsUnreadable": 0,
+       "foreignRunRejections": {},
+       "error": "boom",
+       "recvAt": 1000.03
+      },
+      {
+       "type": "run.status",
+       "status": "error",
+       "runId": "webchat-run-1",
+       "message": "boom",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": ""
+    }
+   ]
+  },
+  "withdrawn then the turn ended from outside": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "endTurn": "final"
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "",
+       "replace": true,
+       "snapshotSource": "chat_delta_replace",
+       "recvAt": 1000.03
+      },
+      {
+       "type": "message.final",
+       "text": "",
+       "diagnosticStopReason": null,
+       "diagnosticTimeoutPhase": null,
+       "diagnosticProviderStarted": null,
+       "diagnosticAborted": false,
+       "gatewayYielded": false,
+       "diagnosticUsage": null,
+       "diagnosticOutputTokens": null,
+       "diagnosticFinalizeCause": "external",
+       "mediaGeneratedUndelivered": false,
+       "observedChildKeys": [],
+       "observedChildKeysTruncated": false,
+       "msgtoolArgsUnreadable": 0,
+       "foreignRunRejections": {},
+       "recvAt": 1000.03
+      },
+      {
+       "type": "run.status",
+       "status": "final",
+       "runId": "webchat-run-1",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": ""
+    }
+   ]
+  },
+  "withdrawn then silence": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "tick": 400
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [],
+     "text": ""
+    }
+   ]
+  },
+  "withdrawn then a cut, then the stream": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "split": true
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "delta",
+       "deltaText": "Another answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "Another answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 4,
+       "state": "final",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "Another answer."
+         }
+        ],
+        "openclawDisplayContent": []
+       }
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [],
+     "text": "",
+     "segment": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "Another answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.04
+      }
+     ],
+     "text": "Another answer."
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "Another answer.",
+       "snapshotSource": "chat_final",
+       "recvAt": 1000.05
+      },
+      {
+       "type": "message.final",
+       "text": "Another answer.",
+       "diagnosticStopReason": null,
+       "diagnosticTimeoutPhase": null,
+       "diagnosticProviderStarted": null,
+       "diagnosticAborted": false,
+       "gatewayYielded": false,
+       "diagnosticUsage": null,
+       "diagnosticOutputTokens": null,
+       "diagnosticFinalizeCause": "gateway_final",
+       "mediaGeneratedUndelivered": false,
+       "observedChildKeys": [],
+       "observedChildKeysTruncated": false,
+       "msgtoolArgsUnreadable": 0,
+       "foreignRunRejections": {},
+       "recvAt": 1000.05
+      },
+      {
+       "type": "run.status",
+       "status": "final",
+       "runId": "webchat-run-1",
+       "recvAt": 1000.05
+      }
+     ],
+     "text": "Another answer."
+    }
+   ]
+  },
+  "a cut, withdrawn, then the stream": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "The first answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "split": true
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "The first answer.\n\nAnother answer.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer.\n\nAnother answer."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 4,
+       "state": "delta",
+       "deltaText": "The first answer.\n\nAnother answer. More.",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer.\n\nAnother answer. More."
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 5,
+       "state": "final",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "The first answer.\n\nAnother answer. More."
+         }
+        ],
+        "openclawDisplayContent": []
+       }
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "The first answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "The first answer."
+    },
+    {
+     "events": [],
+     "text": "",
+     "segment": "The first answer."
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "Another answer.",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": "Another answer."
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "Another answer. More.",
+       "replace": true,
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.05
+      }
+     ],
+     "text": "Another answer. More."
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "Another answer. More.",
+       "snapshotSource": "chat_final",
+       "recvAt": 1000.06
+      },
+      {
+       "type": "message.final",
+       "text": "Another answer. More.",
+       "diagnosticStopReason": null,
+       "diagnosticTimeoutPhase": null,
+       "diagnosticProviderStarted": null,
+       "diagnosticAborted": false,
+       "gatewayYielded": false,
+       "diagnosticUsage": null,
+       "diagnosticOutputTokens": null,
+       "diagnosticFinalizeCause": "gateway_final",
+       "mediaGeneratedUndelivered": false,
+       "observedChildKeys": [],
+       "observedChildKeysTruncated": false,
+       "msgtoolArgsUnreadable": 0,
+       "foreignRunRejections": {},
+       "recvAt": 1000.06
+      },
+      {
+       "type": "run.status",
+       "status": "final",
+       "runId": "webchat-run-1",
+       "recvAt": 1000.06
+      }
+     ],
+     "text": "Another answer. More."
+    }
+   ]
+  },
+  "a retraction recognised late (NO_REPLY)": {
+   "steps": [
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 1,
+       "state": "delta",
+       "deltaText": "NO",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "NO"
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 2,
+       "state": "delta",
+       "deltaText": "",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": ""
+         }
+        ]
+       },
+       "replace": true
+      }
+     }
+    },
+    {
+     "feed": {
+      "type": "event",
+      "event": "chat",
+      "payload": {
+       "sessionKey": "agent:main:atrium:chat:u-1:c-1",
+       "runId": "webchat-run-1",
+       "seq": 3,
+       "state": "final"
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "NO",
+       "snapshotSource": "chat_delta",
+       "recvAt": 1000.01
+      }
+     ],
+     "text": "NO"
+    },
+    {
+     "events": [],
+     "text": ""
+    },
+    {
+     "events": [
+      {
+       "type": "message.snapshot",
+       "text": "",
+       "replace": true,
+       "snapshotSource": "chat_delta_replace",
+       "recvAt": 1000.03
+      },
+      {
+       "type": "message.final",
+       "text": "",
+       "diagnosticStopReason": null,
+       "diagnosticTimeoutPhase": null,
+       "diagnosticProviderStarted": null,
+       "diagnosticAborted": false,
+       "gatewayYielded": false,
+       "diagnosticUsage": null,
+       "diagnosticOutputTokens": null,
+       "diagnosticFinalizeCause": "gateway_final",
+       "mediaGeneratedUndelivered": false,
+       "observedChildKeys": [],
+       "observedChildKeysTruncated": false,
+       "msgtoolArgsUnreadable": 0,
+       "foreignRunRejections": {},
+       "recvAt": 1000.03
+      },
+      {
+       "type": "run.status",
+       "status": "final",
+       "runId": "webchat-run-1",
+       "recvAt": 1000.03
+      }
+     ],
+     "text": ""
+    }
+   ]
+  }
+ }
+}

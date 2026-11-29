@@ -333,7 +333,12 @@ export const FILES_SECTION_PREFIX = "Fichiers : ";
  * its own its `sessions_yield` acknowledgment — then its files, then its tool blocks. The
  * text is the pieces joined by a blank line, followed by the files' names (the cache).
  */
-export function composeBubble(rows: readonly PlanRow[]): { text: string; layout: LayoutRow[] } {
+export function composeBubble(
+  rows: readonly PlanRow[],
+  /** The rows laid out at most: LAYOUT_MAX_ROWS, or a queue bubble's whole scan, whose rows the
+   *  stream no longer holds (lib/liveTail.ts `composeWithOverflow`). */
+  maxRows: number = LAYOUT_MAX_ROWS,
+): { text: string; layout: LayoutRow[] } {
   // THE LAYOUT BOUNDS (`LAYOUT_MAX_*`, codex review 5, finding 2): what the layout renders
   // stops here, and every reader resolves all of it. What is left out is COUNTED on the
   // last row (`cut`) and shown as such — never laid out without its facts.
@@ -383,7 +388,7 @@ export function composeBubble(rows: readonly PlanRow[]): { text: string; layout:
   let widgetsN = 0;
   for (const r of ordered) {
     if (r.hidden || r.role === "user") continue;
-    if (layout.length >= LAYOUT_MAX_ROWS) {
+    if (layout.length >= maxRows) {
       cut.rows++;
       continue;
     }
