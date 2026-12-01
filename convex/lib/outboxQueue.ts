@@ -424,9 +424,22 @@ export async function drainNextQueued(
       const eo = effectiveOrder(m);
       if (eo > maxDispatched) maxDispatched = eo;
     }
+    // Displayed somewhere before (a send refused once it had been placed, re-queued by
+    // bridge.requeueForCall), the message leaves neighbours behind: their display groups
+    // are recomputed from the place it leaves (codex 0.106.1 pass 5) — the regroup reads
+    // from the moved message's former position on.
+    const moved = await ctx.db.get(next.messageId);
     await ctx.db.patch(next.messageId, {
       orderTime: Math.max(Date.now(), maxDispatched + 1),
     });
+    if (moved !== null && moved.orderTime !== QUEUED_ORDER_SENTINEL) {
+      await ctx.scheduler.runAfter(0, internal.displayGroups.regroup, {
+        chatId,
+        groupOnly: true,
+        after: moved._id,
+        afterAt: { orderTime: effectiveOrder(moved), created: moved._creationTime },
+      });
+    }
   }
   // PACED dispatch (not immediate): Convex finalizes on the reply's final
   // frame, but the embedded gateway runtime holds its per-session prompt lock

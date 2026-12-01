@@ -6,146 +6,146 @@
     {
       "id": "announce-reverse-hold",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "basic-turn",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "tool-exec",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "update-plan",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "media-outbound",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "inbound-attachment",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "inbound-attachment-large",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "fork-attachment-rehydrate",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "talk-session",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "spawn-announce-merge",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "spawn-chain-merge",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "spawn-parallel-merge",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "settle-chain-no-synthesis",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "yield-settle-media",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "settle-message-tool-codemode",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "yield-settle-media-param",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "async-task",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "cron-tool",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "agent-request-question",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "agent-request-exec-approval",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "agent-request-approval-replay",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "approval-wait-vs-utility-job",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "approval-wait-vs-existing-session-claim",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "widget-inline",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "widget-off",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "transcript-files-replay",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "utility-hold-frames",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     },
     {
       "id": "emission-check",
       "ok": true,
-      "chat": "b4aaa8fa9ee49154"
+      "chat": "e4ddf00753717880"
     }
   ],
   "verdict": "GO",
-  "at": "2026-11-27T12:45:58.797Z",
+  "at": "2026-12-01T14:42:23.690Z",
   "scenarios": [
     "agent-request-approval-replay",
     "agent-request-exec-approval",
@@ -215,13 +215,13 @@
     "emission-check": "openclaw"
   },
   "flags": [],
-  "atriumSha": "71c84aa7697d065439ced9a14c5efe22180992bc",
+  "atriumSha": "1f255df9fefa9c61df87f7558f002c98fee30de8",
   "worktree": {
     "dirty": true,
-    "deltaSha256": "dfe054da63e712c518577a626de7c0488ffb0b6602c46dc9a3c972a556098c93"
+    "deltaSha256": "7b81f307e35fb4752170d950d9b47c196f0a9d524980ad0ea4cd341688502d98"
   },
-  "supportDigest": "8b91a9f8ef66a37471756c9d0d097d124f84ca0ba5bbfd86597c229d854fd73a",
+  "supportDigest": "792ae17688ae41cf9a090f3c30999f6ab066c7b548ecf76e3d10ff0018e75b4c",
   "authMode": "token",
-  "bridgeVersion": "0.105.1",
+  "bridgeVersion": "0.106.0",
   "vendoredSha256": "9be06b1d5d8d1ad1f13949e6d4fa1c971ff83e5d8f1b5940b8d75eaf4b0108d9"
 }

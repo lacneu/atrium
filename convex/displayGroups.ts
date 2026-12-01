@@ -36,16 +36,35 @@ import {
 } from "./lib/delegationChain";
 import { docBytes } from "./lib/bubbleProjectionStore";
 import { projectionModeOfChat } from "./lib/followUp";
-import { compareOrder } from "./lib/messageOrder";
+import { compareOrder, effectiveOrder } from "./lib/messageOrder";
 import { bubbleInScope, type BubbleScope } from "./lib/projectedRuns";
 import { rowSegment, steerSeqsOf, transcriptStoredText, type ReadMeter } from "./lib/transcriptProjection";
 
 /** Most recent messages a regroup considers. A chain is recent by nature; an older bubble
  *  keeps its cached group. */
 export const REGROUP_WINDOW = 24;
-/** Bytes the whole call may read before the window stops widening (a message can carry
- *  ~800 KiB of text; Convex reads at most 16 MiB per transaction). */
-export const REGROUP_READ_BYTES = 8 * 1024 * 1024;
+/** Bytes the whole call may read before the recent read stops (a message can carry
+ *  ~800 KiB of text; Convex reads at most 16 MiB per transaction — PATCH_STOP_BYTES gives
+ *  the whole chain of bounds). */
+export const REGROUP_READ_BYTES = 6 * 1024 * 1024;
+/** Bytes the read of the display span past the recent messages may add to the meter (the
+ *  fact walk keeps its room under FACT_READ_BYTES). */
+export const SPAN_READ_BYTES = 1024 * 1024;
+/** Messages a regroup reads past the recent ones; a span cut there goes on in a
+ *  continuation. With the recent ones and the predecessor, at most 2 × REGROUP_WINDOW + 1
+ *  units: the fact walk's probes stay under REGROUP_FACT_PROBES for MAX_CHAIN_DEPTH levels. */
+export const SPAN_READ = REGROUP_WINDOW;
+/** The writes of a regroup stop before the meter passes this: a write reads its document
+ *  again, and Convex reads at most 16 MiB per transaction. The chain of bounds, D a
+ *  document (1 MiB at most): the recent read stops past REGROUP_READ_BYTES (≤ 6 MiB + D);
+ *  the predecessor reads at most 3 D (≤ 10); the span, its two index heads and its first
+ *  message whatever the meter says, then stops past REGROUP_READ_BYTES + SPAN_READ_BYTES
+ *  (≤ 13); the fact walk reads nothing past FACT_READ_BYTES but one document (≤ 13); the
+ *  first write, made whatever the meter says so that every pass moves forward, reads one
+ *  (≤ 14); the others stop here (≤ 15 MiB). From a meter under GROUP_START_BYTES, where
+ *  grouping starts; the anchoring phase before it is bounded by ANCHOR_STOP_BYTES per
+ *  anchor started, its own worst case (one anchor and its writes) aside. */
+export const PATCH_STOP_BYTES = 15 * 1024 * 1024;
 /** Anchoring stops before this many bytes were read (one anchor reads at most ~6.5 MiB:
  *  eight bubble documents), and hands the rest on. */
 export const ANCHOR_STOP_BYTES = 4 * 1024 * 1024;
@@ -68,19 +87,291 @@ const metered = <T>(meter: Meter, doc: T): T => {
   meter.bytes += docBytes(doc);
   return doc;
 };
+/** A write reads its document again (Convex charges it): charged before it is made (codex
+ *  0.106.1 pass 5: the anchoring writes went uncounted). */
+async function patchMetered<T extends "subAgents" | "transcriptSpawns" | "messages">(
+  ctx: MutationCtx,
+  meter: Meter,
+  doc: Doc<T>,
+  fields: Partial<Doc<T>>,
+): Promise<void> {
+  metered(meter, doc);
+  await ctx.db.patch(doc._id as Id<T>, fields as never);
+}
 
-/** The window, oldest first in DISPLAY order (the order listByChat shows), bounded in
- *  count and by the shared meter. */
-async function windowOf(ctx: MutationCtx, chatId: Id<"chats">, meter: Meter): Promise<Doc<"messages">[]> {
-  const out: Doc<"messages">[] = [];
+type Message = Doc<"messages">;
+
+/** The UNPLACED messages displayed after `start` (compareOrder): `by_chat_order_time` with
+ *  no `orderTime`, by creation — their display order. `below`: the read stops there (the
+ *  caller holds every unplaced message created from it on, `start` among them when it is
+ *  one). */
+async function* unplacedAfter(
+  ctx: MutationCtx,
+  chatId: Id<"chats">,
+  start: Message,
+  below?: number,
+): AsyncGenerator<Message> {
   for await (const m of ctx.db
     .query("messages")
-    .withIndex("by_chat", (q) => q.eq("chatId", chatId))
-    .order("desc")) {
-    out.push(metered(meter, m));
-    if (out.length >= REGROUP_WINDOW || meter.bytes >= REGROUP_READ_BYTES) break;
+    .withIndex("by_chat_order_time", (q) => {
+      const from = q.eq("chatId", chatId).eq("orderTime", undefined).gte("_creationTime", effectiveOrder(start));
+      return below === undefined ? from : from.lt("_creationTime", below);
+    })) {
+    if (compareOrder(m, start) > 0) yield m;
   }
-  return out.sort(compareOrder);
+}
+
+/** The PLACED messages displayed after `start` (`start` itself too if `inclusive`):
+ *  `by_chat_order_time` by `orderTime`, then creation — their display order. */
+async function* placedFrom(
+  ctx: MutationCtx,
+  chatId: Id<"chats">,
+  start: Message,
+  inclusive: boolean,
+): AsyncGenerator<Message> {
+  const at = effectiveOrder(start);
+  // The messages placed at the same instant as `start`, displayed after it by creation
+  // (queued follow-ups share QUEUED_ORDER_SENTINEL), then every later placement.
+  for await (const m of ctx.db
+    .query("messages")
+    .withIndex("by_chat_order_time", (q) =>
+      inclusive
+        ? q.eq("chatId", chatId).eq("orderTime", at).gte("_creationTime", start._creationTime)
+        : q.eq("chatId", chatId).eq("orderTime", at).gt("_creationTime", start._creationTime),
+    )) {
+    yield m;
+  }
+  for await (const m of ctx.db
+    .query("messages")
+    .withIndex("by_chat_order_time", (q) => q.eq("chatId", chatId).gt("orderTime", at))) {
+    yield m;
+  }
+}
+
+/** The message displayed right before `start`, or null (it is the first). The display
+ *  predecessor of the span's first message: its cached group is the one the span continues. */
+async function predecessorOf(ctx: MutationCtx, chatId: Id<"chats">, start: Message, meter: Meter): Promise<Message | null> {
+  const at = effectiveOrder(start);
+  const tie = await ctx.db
+    .query("messages")
+    .withIndex("by_chat_order_time", (q) =>
+      q.eq("chatId", chatId).eq("orderTime", at).lt("_creationTime", start._creationTime),
+    )
+    .order("desc")
+    .first();
+  // A range below a number also holds the documents with no `orderTime` (they sort first):
+  // bounded below, it holds placed ones only.
+  const probe =
+    tie ??
+    (await ctx.db
+      .query("messages")
+      .withIndex("by_chat_order_time", (q) =>
+        q.eq("chatId", chatId).gte("orderTime", -Number.MAX_VALUE).lt("orderTime", at),
+      )
+      .order("desc")
+      .first());
+  if (probe !== null) metered(meter, probe);
+  const placed = probe !== null && probe.orderTime !== undefined ? probe : null;
+  // Unplaced: created before `start`'s instant — or AT it, by a message `start` (placed
+  // there) was created after.
+  const unplaced = (
+    await ctx.db
+      .query("messages")
+      .withIndex("by_chat_order_time", (q) => {
+        const half = q.eq("chatId", chatId).eq("orderTime", undefined);
+        return start.orderTime === undefined ? half.lt("_creationTime", at) : half.lte("_creationTime", at);
+      })
+      .order("desc")
+      .take(start.orderTime === undefined ? 1 : 2)
+  )
+    .map((m) => metered(meter, m))
+    .find((m) => compareOrder(m, start) < 0);
+  if (placed === null) return unplaced ?? null;
+  if (unplaced === undefined) return placed;
+  return compareOrder(placed, unplaced) > 0 ? placed : unplaced;
+}
+
+/** The messages displayed from `start` on, merged from both halves, as long as the read
+ *  stays under SPAN_READ messages not in `known` and the meter under its budget. `known`:
+ *  messages already read, standing in for their documents when met again; with
+ *  `knownFrom`, they are EVERY unplaced message created from it on (the unplaced half stops
+ *  there, and they come from memory). `cut`: the span stops before the end of the display —
+ *  what it holds is still contiguous (both halves are read in display order, and the merge
+ *  stops at the first message it may not read). */
+async function spanFrom(
+  ctx: MutationCtx,
+  chatId: Id<"chats">,
+  meter: Meter,
+  start: Message,
+  inclusive: boolean,
+  known: readonly Message[] = [],
+  knownFrom?: number,
+): Promise<{ span: Message[]; cut: boolean }> {
+  const knownById = new Map(known.map((m) => [m._id as string, m]));
+  const after = (m: Message) => {
+    const c = compareOrder(m, start);
+    return c > 0 || (inclusive && c === 0);
+  };
+  // From memory: what the unplaced half does not return — the known unplaced ones from
+  // `knownFrom` on, and `start` itself when it is unplaced and in the span.
+  const memory = (
+    knownFrom !== undefined
+      ? known.filter((m) => m.orderTime === undefined && m._creationTime >= knownFrom)
+      : inclusive && start.orderTime === undefined
+        ? [start]
+        : []
+  )
+    .filter(after)
+    .sort(compareOrder);
+  async function* fromMemory(): AsyncGenerator<Message> {
+    yield* memory;
+  }
+  const streams = [unplacedAfter(ctx, chatId, start, knownFrom), placedFrom(ctx, chatId, start, inclusive), fromMemory()];
+  const FROM_MEMORY = 2;
+  // Every document an index read returns is charged when it is read, chosen or not.
+  const pull = async (i: number): Promise<Message | null> => {
+    const next = await streams[i]!.next();
+    if (next.done === true) return null;
+    return i === FROM_MEMORY ? next.value : metered(meter, next.value);
+  };
+  const heads: Array<Message | null> = [];
+  for (let i = 0; i < streams.length; i++) heads.push(await pull(i));
+  const span: Message[] = [];
+  let read = 0;
+  for (;;) {
+    let pick = -1;
+    for (let i = 0; i < heads.length; i++) {
+      const h = heads[i];
+      if (h != null && (pick < 0 || compareOrder(h, heads[pick]!) < 0)) pick = i;
+    }
+    if (pick < 0) return { span, cut: false };
+    const head = heads[pick]!;
+    const held = knownById.get(head._id);
+    // Whatever an index read returns costs its bytes, a known message read again (a recent
+    // placed one, met in the placed half) as much as a new one: the span stops at the
+    // budget either way (codex 0.106.1 pass 2: recent placed bubbles of 800 KiB took the
+    // transaction past 16 MiB). Never before its first message: every pass moves forward,
+    // even one whose span has no predecessor to continue from.
+    if (pick !== FROM_MEMORY && span.length > 0 && meter.bytes >= REGROUP_READ_BYTES + SPAN_READ_BYTES) {
+      return { span, cut: true };
+    }
+    if (held === undefined && pick !== FROM_MEMORY) {
+      if (read >= SPAN_READ) return { span, cut: true };
+      read++;
+      span.push(head);
+    } else {
+      // A known message stands for itself.
+      span.push(held ?? head);
+    }
+    heads[pick] = await pull(pick);
+  }
+}
+
+/** Where a regroup starts. `recent` (the default): the REGROUP_WINDOW most recent messages
+ *  by creation — those created before `before` only, `quota` of them, when an earlier
+ *  regroup read the newer ones but could not read them all. `after`: the continuation of a
+ *  span cut at `at` (the display position of its last unit). */
+export type RegroupFrom =
+  | { kind: "recent"; before?: number; quota?: number }
+  | { kind: "after"; id: Id<"messages">; at: { orderTime: number; created: number } };
+
+type Window = {
+  window: Message[];
+  /** The span stops before the end of the display: it goes on from its last unit. */
+  cut: boolean;
+  /** The first unit is a predecessor whose cached group the span continues; false when the
+   *  span starts at the conversation's first message. */
+  anchored: boolean;
+  /** The recent read stopped on bytes before its quota: the older ones are left to read. */
+  olderRecent?: { before: number; quota: number };
+};
+
+/** The window, oldest first in DISPLAY order (the order listByChat shows): a CONTIGUOUS
+ *  span of the display whose first unit's cached group is the one the rest continues.
+ *
+ *  A regroup follows the writes: the messages written since the last one are among the
+ *  most recent by creation. A message moves once written only when the outbox drain
+ *  dispatches it to the end of the display (lib/outboxQueue.ts): from
+ *  QUEUED_ORDER_SENTINEL, after every bubble, or — a send re-queued once displayed
+ *  (bridge.requeueForCall) — from inside the display, and the drain then plans a regroup
+ *  from the place it leaves (codex 0.106.1 pass 5). Displayed in order of placement
+ *  (`orderTime`, else creation), they may stand anywhere — a bubble born late from the transcript rows is placed early,
+ *  a follow-up dispatched late is placed at the end. The span starts at the one displayed
+ *  first and runs to the end of the display, every message in between read, whenever
+ *  created; its first unit is the message displayed right before it, whose cache nothing
+ *  written since can have changed (bench 2026-11-25: a late bubble standing first cut one
+ *  chain in two at the 46th message; codex 0.106.1 pass 1: a span starting at a creation
+ *  time left the late bubbles out). Bounded: a span cut by SPAN_READ or the meter is
+ *  `cut`, and the regroup goes on from its last unit in a continuation; a recent read cut
+ *  by bytes leaves its older part to another regroup (`olderRecent`). */
+async function windowOf(ctx: MutationCtx, chatId: Id<"chats">, meter: Meter, from: RegroupFrom): Promise<Window> {
+  if (from.kind === "after") {
+    const doc = await ctx.db.get(from.id);
+    if (doc !== null) metered(meter, doc);
+    const at = from.at;
+    // The position, not the message: one moved since (a follow-up dispatched) or deleted
+    // leaves the cursor where the span stopped.
+    const stayed = doc !== null && doc.chatId === chatId && effectiveOrder(doc) === at.orderTime && doc._creationTime === at.created;
+    const position = stayed
+      ? doc
+      : ({ _id: from.id, chatId, orderTime: at.orderTime, _creationTime: at.created } as unknown as Message);
+    const first = stayed ? doc : await predecessorOf(ctx, chatId, position, meter);
+    const { span, cut } = await spanFrom(ctx, chatId, meter, first ?? position, false);
+    return { window: first === null ? span : [first, ...span], cut, anchored: first !== null };
+  }
+  const quota = from.quota ?? REGROUP_WINDOW;
+  const recent: Message[] = [];
+  let exhausted = true;
+  let byBytes = false;
+  for await (const m of ctx.db
+    .query("messages")
+    .withIndex("by_chat", (q) =>
+      from.before === undefined ? q.eq("chatId", chatId) : q.eq("chatId", chatId).lt("_creationTime", from.before),
+    )
+    .order("desc")) {
+    recent.push(metered(meter, m));
+    if (recent.length >= quota || meter.bytes >= REGROUP_READ_BYTES) {
+      exhausted = false;
+      byBytes = recent.length < quota;
+      break;
+    }
+  }
+  if (recent.length === 0) return { window: [], cut: false, anchored: false };
+  const older = byBytes ? { before: recent[recent.length - 1]!._creationTime, quota: quota - recent.length } : undefined;
+  // The whole conversation was read: every message is in the span.
+  if (exhausted && from.before === undefined) {
+    return { window: recent.sort(compareOrder), cut: false, anchored: false };
+  }
+  const first = recent.reduce((a, b) => (compareOrder(b, a) < 0 ? b : a));
+  const before = await predecessorOf(ctx, chatId, first, meter);
+  // Read from the newest: `recent` holds every unplaced message created from its oldest
+  // on. Read from `before`: only those of its own range.
+  const { span, cut } =
+    from.before === undefined
+      ? await spanFrom(ctx, chatId, meter, first, true, recent, recent[recent.length - 1]!._creationTime)
+      : await spanFrom(ctx, chatId, meter, first, true, recent);
+  return {
+    window: before === null ? span : [before, ...span],
+    cut,
+    anchored: before !== null,
+    ...(older !== undefined ? { olderRecent: older } : {}),
+  };
+}
+
+/** Up to `n` documents of `q`, each charged as it is read; null when the fact budget ran
+ *  out before the list was whole (a partial list is never a proof). Past FACT_READ_BYTES at
+ *  most one document is read (codex 0.106.1 pass 4: five task rows of 800 KiB read at once
+ *  took the call past 16 MiB). */
+async function probe<T>(q: AsyncIterable<T>, n: number, meter: Meter): Promise<T[] | null> {
+  const out: T[] = [];
+  const it = q[Symbol.asyncIterator]();
+  while (out.length < n) {
+    if (meter.bytes >= FACT_READ_BYTES) return null;
+    const next = await it.next();
+    if (next.done === true) return out;
+    out.push(metered(meter, next.value));
+  }
+  return out;
 }
 
 /** Every fact the rules may ask about the runs of `runs`, walked up to MAX_CHAIN_DEPTH
@@ -115,13 +406,12 @@ async function loadFacts(
           continue;
         }
         probes++;
-        const entries = (
-          await ctx.db
-            .query("transcriptRows")
-            .withIndex("by_chat_send", (q) => q.eq("chatId", chatId).eq("sendId", runId))
-            .take(LAUNCHES_PER_CHILD + 1)
-        ).map((r) => metered(meter, r));
-        if (entries.length > LAUNCHES_PER_CHILD) {
+        const entries = await probe(
+          ctx.db.query("transcriptRows").withIndex("by_chat_send", (q) => q.eq("chatId", chatId).eq("sendId", runId)),
+          LAUNCHES_PER_CHILD + 1,
+          meter,
+        );
+        if (entries === null || entries.length > LAUNCHES_PER_CHILD) {
           unknown.add(runId);
           continue;
         }
@@ -142,12 +432,15 @@ async function loadFacts(
             continue;
           }
           probes++;
-          const rows = (
-            await ctx.db
-              .query("subAgents")
-              .withIndex("by_child", (q) => q.eq("childSessionKey", `task:${ref.taskId}`))
-              .take(LAUNCHES_PER_CHILD + 1)
-          ).map((r) => metered(meter, r));
+          const rows = await probe(
+            ctx.db.query("subAgents").withIndex("by_child", (q) => q.eq("childSessionKey", `task:${ref.taskId}`)),
+            LAUNCHES_PER_CHILD + 1,
+            meter,
+          );
+          if (rows === null) {
+            unknown.add(runId);
+            continue;
+          }
           if (rows.length > LAUNCHES_PER_CHILD) {
             overflow.add(ref.taskId);
             continue;
@@ -171,12 +464,15 @@ async function loadFacts(
             break;
           }
           probes++;
-          const facts = (
-            await ctx.db
-              .query("transcriptSpawns")
-              .withIndex("by_chat_child_run", (q) => q.eq("chatId", chatId).eq("childRunId", child))
-              .take(LAUNCHES_PER_CHILD + 1)
-          ).map((f) => metered(meter, f));
+          const facts = await probe(
+            ctx.db.query("transcriptSpawns").withIndex("by_chat_child_run", (q) => q.eq("chatId", chatId).eq("childRunId", child)),
+            LAUNCHES_PER_CHILD + 1,
+            meter,
+          );
+          if (facts === null) {
+            unknown.add(runId);
+            break;
+          }
           if (facts.length > LAUNCHES_PER_CHILD) {
             overflow.add(child);
             continue;
@@ -201,13 +497,16 @@ async function loadFacts(
 }
 
 /** Recompute the display groups of the chat's most recent bubbles; returns how many
- *  messages changed. */
+ *  messages changed. What it could not do within one transaction goes on in continuations:
+ *  a span cut by its bounds, or whose writes would pass PATCH_STOP_BYTES, from its last
+ *  settled unit; recent messages left unread by bytes, from where the read stopped. */
 export async function regroupChat(
   ctx: MutationCtx,
   chatId: Id<"chats">,
   meter: Meter = { bytes: 0 },
+  from: RegroupFrom = { kind: "recent" },
 ): Promise<number> {
-  const window = await windowOf(ctx, chatId, meter);
+  const { window, cut, anchored, olderRecent } = await windowOf(ctx, chatId, meter, from);
   const runs = window.flatMap((m) => (m.role === "assistant" && m.runId !== undefined ? [m.runId] : []));
   const facts = await loadFacts(ctx, chatId, runs, meter);
   const units: GroupUnit[] = window.map((m) => ({
@@ -219,11 +518,40 @@ export async function regroupChat(
     ...(m.displayGroupId !== undefined ? { current: m.displayGroupId } : {}),
   }));
   const resolver = new ChainResolver(facts);
-  const changes = groupMessages(units, (runId, scope) => resolver.root(runId, scope));
-  for (const [id, groupId] of changes) {
-    await ctx.db.patch(id as Id<"messages">, { displayGroupId: groupId });
+  const changes = groupMessages(units, (runId, scope) => resolver.root(runId, scope), anchored);
+  // In display order: a write reads its document again (Convex charges it), so the writes
+  // stop at PATCH_STOP_BYTES — after the first, every pass moves forward — and the span
+  // goes on from the last unit whose cache is now right (codex 0.106.1 pass 3).
+  let settled = window.length - 1;
+  let written = 0;
+  for (let i = 0; i < window.length; i++) {
+    const m = window[i]!;
+    if (!changes.has(m._id)) continue;
+    if (written > 0 && meter.bytes + docBytes(m) > PATCH_STOP_BYTES) {
+      settled = i - 1;
+      break;
+    }
+    await patchMetered(ctx, meter, m, { displayGroupId: changes.get(m._id) });
+    written++;
   }
-  return changes.size;
+  const last = window[settled];
+  if ((cut || settled < window.length - 1) && last !== undefined) {
+    await ctx.scheduler.runAfter(0, internal.displayGroups.regroup, {
+      chatId,
+      groupOnly: true,
+      after: last._id,
+      afterAt: { orderTime: effectiveOrder(last), created: last._creationTime },
+    });
+  }
+  if (olderRecent !== undefined) {
+    await ctx.scheduler.runAfter(0, internal.displayGroups.regroup, {
+      chatId,
+      groupOnly: true,
+      recentBefore: olderRecent.before,
+      recentQuota: olderRecent.quota,
+    });
+  }
+  return written;
 }
 
 /** `liveBubbleFor` (lib/projectedRuns.ts), every document it reads charged to the meter. */
@@ -325,7 +653,7 @@ async function rowsOfFact(
       r.kind !== "task" &&
       r.anchorPending !== true
     ) {
-      await ctx.db.patch(r._id, { anchorPending: true });
+      await patchMetered(ctx, meter, r, { anchorPending: true });
     }
   }
   return rows.filter(
@@ -348,11 +676,11 @@ async function anchorFromFact(
   if (bubble === null) return "done";
   for (const row of rows) {
     if (bubble === "pending") {
-      if (row.anchorPending !== true) await ctx.db.patch(row._id, { anchorPending: true });
+      if (row.anchorPending !== true) await patchMetered(ctx, meter, row, { anchorPending: true });
       continue;
     }
     if (row.parentMessageId === bubble && row.anchorExact === true && row.anchorPending === undefined) continue;
-    await ctx.db.patch(row._id, { parentMessageId: bubble, anchorExact: true, anchorPending: undefined });
+    await patchMetered(ctx, meter, row, { parentMessageId: bubble, anchorExact: true, anchorPending: undefined });
   }
   return bubble === "pending" ? "pending" : "done";
 }
@@ -362,16 +690,19 @@ async function settleFactAnchor(
   ctx: MutationCtx,
   fact: Doc<"transcriptSpawns">,
   outcome: "pending" | "done",
+  meter: Meter,
 ): Promise<void> {
   if (outcome === "done") {
     if (fact.anchorPending !== undefined || fact.anchorTries !== undefined) {
-      await ctx.db.patch(fact._id, { anchorPending: undefined, anchorTries: undefined });
+      await patchMetered(ctx, meter, fact, { anchorPending: undefined, anchorTries: undefined });
     }
     return;
   }
   const tries = (fact.anchorTries ?? 0) + 1;
-  await ctx.db.patch(
-    fact._id,
+  await patchMetered(
+    ctx,
+    meter,
+    fact,
     tries >= MAX_ANCHOR_TRIES ? { anchorPending: undefined, anchorTries: tries } : { anchorPending: true, anchorTries: tries },
   );
 }
@@ -423,9 +754,17 @@ export const regroup = internalMutation({
     spawnIds: v.optional(v.array(v.id("transcriptSpawns"))),
     /** A continuation that only regroups (the anchors were done by the call before). */
     groupOnly: v.optional(v.boolean()),
+    /** With `groupOnly`: the last settled unit of a span cut by its bounds, and its display
+     *  position then — the regroup goes on from that position. */
+    after: v.optional(v.id("messages")),
+    afterAt: v.optional(v.object({ orderTime: v.number(), created: v.number() })),
+    /** With `groupOnly`: the recent messages created before this, `recentQuota` of them,
+     *  an earlier regroup left unread (bytes). */
+    recentBefore: v.optional(v.number()),
+    recentQuota: v.optional(v.number()),
   },
   returns: v.null(),
-  handler: async (ctx, { chatId, spawnIds, groupOnly }) => {
+  handler: async (ctx, { chatId, spawnIds, groupOnly, after, afterAt, recentBefore, recentQuota }) => {
     const meter: Meter = { bytes: 0 };
     const chat = metered(meter, await ctx.db.get(chatId));
     if (chat === null || !transcriptStoredText(chat)) return null;
@@ -454,14 +793,20 @@ export const regroup = internalMutation({
         }
         const fact = metered(meter, await ctx.db.get(queue[i]!));
         if (fact === null || fact.chatId !== chatId) continue;
-        await settleFactAnchor(ctx, fact, await anchorFromFact(ctx, fact, meter));
+        await settleFactAnchor(ctx, fact, await anchorFromFact(ctx, fact, meter), meter);
       }
     }
     if (meter.bytes >= GROUP_START_BYTES) {
       await ctx.scheduler.runAfter(0, internal.displayGroups.regroup, { chatId, groupOnly: true });
       return null;
     }
-    await regroupChat(ctx, chatId, meter);
+    const from: RegroupFrom =
+      groupOnly === true && after !== undefined && afterAt !== undefined
+        ? { kind: "after", id: after, at: afterAt }
+        : groupOnly === true && recentBefore !== undefined
+          ? { kind: "recent", before: recentBefore, ...(recentQuota !== undefined ? { quota: recentQuota } : {}) }
+          : { kind: "recent" };
+    await regroupChat(ctx, chatId, meter, from);
     return null;
   },
 });

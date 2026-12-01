@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.106.1] — The status after a resumed run, and delegated answers kept whole
+
+Corrective release. No breaking changes. Deploy the Convex functions before the bridge, as
+usual. No schema change and no data migration.
+
+- **"Finishing up…" no longer stays on once the agent works again.** When the gateway reported
+  that a run was finishing, then started a tool, delivered an item or started the run again,
+  the conversation kept reading "Finishing up…" while the agent was working. It goes back to
+  "Generating…" as soon as the gateway resumes work — once, and never over a pending approval,
+  a question, a retry back-off or a compaction.
+- **A delegated answer stays one answer, however long.** On a projected conversation, the
+  bubbles of one delegation chain read as one answer. A chain longer than the part of the
+  conversation each update looked at, or a bubble written late from the transcript and placed
+  earlier, could cut that answer in two; a message placed inside a chain could leave the part
+  after it joined to the part before. Groups are now recomputed over the conversation as it is
+  displayed, from the message before the earliest one written to the end — in several steps on
+  a long or heavy conversation — and a message sent later than it was first shown also
+  regroups the place it leaves. Deleting or regenerating a delegated answer starts at its real
+  first bubble again.
+- **Regrouping a conversation of very large messages stays within Convex's limits.** Every
+  document an update reads, and every one it rewrites, now counts toward one budget kept under
+  the 16 MiB a transaction may read; what does not fit continues in the next step instead of
+  failing.
+
 ## [0.106.0] — A reply streams on OpenClaw 2026.10.33 as the Control UI shows it
 
 Display release for instances on OpenClaw 2026.10.33; nothing changes on 2026.9.36. No

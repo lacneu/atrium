@@ -950,6 +950,12 @@ export class Normalizer {
    *  comments below discuss is that former timer; their ordering rules still govern
    *  the flag and the label. */
   private finishingSuspended = false;
+  /** The phase this normalizer last published for the turn (`stamp` records it).
+   *  After an ORDINARY `finishing` — no holder — nothing else remembers that the
+   *  label says `post_processing`: the 60 s timer that did was removed with the
+   *  terminal timers, and with it the only thing a resumption could cancel, so the
+   *  turn kept saying "Finishing up…" while the gateway went back to work. */
+  private publishedPhase: string | null = null;
   /** A tool is waiting on a human approval this app cannot grant (G-21). */
   /** The approvals awaiting a human, BY ID.
    *
@@ -1102,6 +1108,7 @@ export class Normalizer {
     this.lifecycleEnded = false;
     this.inRetryingPhase = false;
     this.finishingSuspended = false;
+    this.publishedPhase = null;
     this.clearApprovals();
     this.pendingQuestionIds.clear();
     // Per TURN, not per release: `clearApprovals` also runs when the turn ends and
@@ -1266,6 +1273,12 @@ export class Normalizer {
   /** The events a producer hands out: received at `now`, and in queue mode every
    *  live-text write marked `tail` — Convex reads a write without it as cumulative. */
   private stamp(events: BridgeEvent[], now: number | null): BridgeEvent[] {
+    for (const e of events) {
+      if (e.type !== EVENT_TURN_PHASE || typeof e.phase !== "string") continue;
+      // A conditional clear only replaces a back-off label (turn-sink `onlyIfRetrying`).
+      if (e.onlyIfRetrying === true && this.publishedPhase !== "retrying") continue;
+      this.publishedPhase = e.phase;
+    }
     if (this.liveTextIsTail()) {
       for (const e of events) {
         if (e.type === EVENT_MESSAGE_DELTA || e.type === EVENT_MESSAGE_SNAPSHOT || e.type === EVENT_MESSAGE_FINAL) {
@@ -3814,7 +3827,10 @@ export class Normalizer {
   }
 
   private noteGatewayResumedWork(events: BridgeEvent[], now: number): void {
-    if (!this.cancelFinishingGrace()) return;
+    // Both are consumed here, the held promise AND the published label: an ordinary
+    // `finishing` leaves no promise to cancel, only the label it published.
+    const promised = this.cancelFinishingGrace();
+    if (!promised && this.publishedPhase !== "post_processing") return;
     // …AND THE LABEL MUST STOP SAYING "Finishing up…" — unless something with a
     // stronger claim on it is already speaking.
     //
@@ -4051,7 +4067,9 @@ export class Normalizer {
       // 60 s promise and left the recovery window it had already handed off to —
       // `finishing -> 60 s -> window -> lifecycle:start` then closed the turn as a
       // success twelve seconds into a run that had only just begun.
-      if (this.cancelFinishingGrace()) {
+      // A follow-on run after `finishing -> end` holds no promise any more (the end
+      // consumed it), yet the label is still the ended run's.
+      if (this.cancelFinishingGrace() || this.publishedPhase === "post_processing") {
         events.push({ type: EVENT_TURN_PHASE, phase: "generating" });
       }
       this.finishingSuspended = false; // a new run owns the turn now

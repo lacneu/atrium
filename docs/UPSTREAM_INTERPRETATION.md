@@ -350,7 +350,7 @@ identical. The two broken anchors are real and are each recorded:
 **The RETRACTION delta, handled without a capture.** 2026.9.5 adds a retraction —
 `delta { deltaText: "", replace: true }`, carrying a `message` whose text is empty.
 The append path still drops any delta whose text is empty
-(`bridge/src/providers/openclaw/normalizer.ts:2160`, the `&& deltaText` guard), so
+(`bridge/src/providers/openclaw/normalizer.ts:2173`, the `&& deltaText` guard), so
 the retraction has its own branch in `handleChat`. From v2026.10.33 the same frame closes
 every run whose text was committed to the transcript (§1): on the wire, a text taken back and
 a text recorded are one frame, and the Control UI tells them apart by its durable rows. The

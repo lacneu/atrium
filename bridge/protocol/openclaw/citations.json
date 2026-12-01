@@ -1225,14 +1225,14 @@
     },
     {
       "source": "docs/UPSTREAM_INTERPRETATION.md",
-      "cite": "bridge/src/providers/openclaw/normalizer.ts:2160",
+      "cite": "bridge/src/providers/openclaw/normalizer.ts:2173",
       "repo": "atrium",
       "tag": null,
       "path": "bridge/src/providers/openclaw/normalizer.ts",
       "lines": [
         [
-          2160,
-          2160
+          2173,
+          2173
         ]
       ],
       "literals": [

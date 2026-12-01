@@ -264,12 +264,14 @@ export type GroupUnit = {
  * The display group of each message of a window, in display order. The first unit's
  * predecessor is outside the window: its cached group is kept as the context the next
  * units join (its own value is only ever SET to its own id, when a group now starts
- * there). Returns the groups that differ from the cache: id → new value (undefined =
- * shown alone).
+ * there). `anchored: false` — the first unit is the conversation's first message: no
+ * group reaches it from before, and its cache is recomputed like any other. Returns the
+ * groups that differ from the cache: id → new value (undefined = shown alone).
  */
 export function groupMessages(
   units: readonly GroupUnit[],
   rootOf: (runId: string, scope: ChainScope) => string,
+  anchored = true,
 ): Map<string, string | undefined> {
   const desired = new Map<string, string | undefined>();
   type Open = { key: string; root: string; sessionKey: string; instanceName?: string; members: string[] };
@@ -297,7 +299,7 @@ export function groupMessages(
         ? null
         : {
             // The window's first unit carries the group it already belongs to.
-            key: i === 0 && u.current !== undefined ? u.current : u.id,
+            key: anchored && i === 0 && u.current !== undefined ? u.current : u.id,
             root,
             sessionKey: u.sessionKey!,
             ...(u.instanceName !== undefined ? { instanceName: u.instanceName } : {}),

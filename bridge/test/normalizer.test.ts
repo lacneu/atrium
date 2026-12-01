@@ -3037,6 +3037,110 @@ describe("G-20: lifecycle `finishing` and terminal metadata", () => {
     expect(n.nextTimeout(clock.now)).toBe(BASE_RECV_TIMEOUT);
   });
 
+  // RESUMED WORK TAKES "Finishing up…" BACK. The 60 s finishing timer was what told a
+  // resumption that a `finishing` stood; removing it (lot 7a) left only the HOLDER flag,
+  // so after an ordinary `finishing` — nobody holding it — every resume signal found
+  // nothing to cancel and the label kept saying the turn was wrapping up while the
+  // gateway ran tools for minutes.
+  const toolStart = (toolCallId: string, runId = OWN_RUN) => ({
+    event: "agent",
+    payload: {
+      sessionKey: SESSION_KEY,
+      runId,
+      stream: "tool",
+      data: { name: "exec", phase: "start", toolCallId },
+    },
+  });
+  const phasesOf = (events: Array<{ type: string; phase?: unknown }>) =>
+    events.filter((e) => e.type === "turn.phase").map((e) => e.phase);
+
+  it("a tool started after an ordinary `finishing` says `generating` again, once", () => {
+    const { n, clock } = startTurn();
+    n.feed(lifecycle({ phase: "finishing" }), clock.tick());
+    expect(phasesOf(n.feed(toolStart("tc-1"), clock.tick()))).toEqual(["generating"]);
+    // A transition, not a state: the next start re-emits nothing.
+    expect(phasesOf(n.feed(toolStart("tc-2"), clock.tick()))).toEqual([]);
+  });
+
+  it("a tool started on the delivery lane (item frame) after `finishing` takes the label back", () => {
+    const { n, clock } = startTurn();
+    n.feed(lifecycle({ phase: "finishing" }), clock.tick());
+    const resumed = n.feed(
+      {
+        event: "agent",
+        payload: {
+          sessionKey: SESSION_KEY,
+          runId: OWN_RUN,
+          stream: "item",
+          data: { itemId: "it-1", kind: "tool", name: "exec", phase: "start", status: "running" },
+        },
+      },
+      clock.tick(),
+    );
+    expect(phasesOf(resumed)).toEqual(["generating"]);
+  });
+
+  it("a follow-on run after `finishing -> end` does not inherit the finished run's label", () => {
+    const { n, clock } = startTurn();
+    n.feed(lifecycle({ phase: "finishing" }), clock.tick());
+    n.feed(lifecycle({ phase: "end", livenessState: "working" }), clock.tick());
+    const started = n.feed(lifecycle({ phase: "start" }), clock.tick());
+    expect(phasesOf(started)).toEqual(["generating"]);
+  });
+
+  it("the answer written after `finishing` is not resumed work: the label stays", () => {
+    // The corpus's common order (461 assistant frames follow a `finishing`): the text
+    // IS the answer the gateway is closing out.
+    const { n, clock } = startTurn();
+    n.feed(lifecycle({ phase: "finishing" }), clock.tick());
+    const text = n.feed(
+      {
+        event: "agent",
+        payload: {
+          sessionKey: SESSION_KEY,
+          runId: OWN_RUN,
+          stream: "assistant",
+          data: { text: "Voici la réponse.", phase: "final_answer" },
+        },
+      },
+      clock.tick(),
+    );
+    expect(phasesOf(text)).toEqual([]);
+  });
+
+  it("a back-off's conditional clear does not count as taking the finishing label back", () => {
+    // `onlyIfRetrying` replaces a `retrying` label only (turn-sink); read as a plain
+    // `generating`, it would leave the stored `post_processing` with nothing left to
+    // take it back when the gateway resumes.
+    const { n, clock } = startTurn();
+    n.feed(
+      chatStatus({ phase: "starting_model", retry: { attempt: 2, maxAttempts: 10, reason: "rate_limit" } }),
+      clock.tick(),
+    );
+    expect(phasesOf(n.feed(lifecycle({ phase: "finishing" }), clock.tick()))).toEqual(["post_processing"]);
+    const text = n.feed(
+      {
+        event: "agent",
+        payload: {
+          sessionKey: SESSION_KEY,
+          runId: OWN_RUN,
+          stream: "assistant",
+          data: { text: "Voici la réponse.", phase: "final_answer" },
+        },
+      },
+      clock.tick(),
+    );
+    expect(
+      text.filter((e) => e.type === "turn.phase").every((e) => (e as { onlyIfRetrying?: boolean }).onlyIfRetrying === true),
+    ).toBe(true);
+    expect(phasesOf(n.feed(toolStart("tc-after-backoff"), clock.tick()))).toEqual(["generating"]);
+  });
+
+  it("a tool start with no `finishing` before it publishes no phase", () => {
+    const { n, clock } = startTurn();
+    expect(phasesOf(n.feed(toolStart("tc-plain"), clock.tick()))).toEqual([]);
+  });
+
 
   it("a failed tool on a DELIVERY run carries the gateway's reason, not just `error`", () => {
     // The item stream is the only telemetry a tool gets on a delivery run — there
