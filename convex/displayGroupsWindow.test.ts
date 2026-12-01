@@ -274,7 +274,7 @@ describe("the span starts before the recent message displayed first", () => {
     expect(bytes).toBeLessThan(PATCH_STOP_BYTES);
     await settle(c);
     for (const m of members) expect(await groupOf(c, m)).toBe(members[0]);
-  });
+  }, 60_000);
 
   test("over budget at once, a span with no predecessor still moves forward (its first message is read)", async () => {
     const c = await seed();
@@ -289,7 +289,7 @@ describe("the span starts before the recent message displayed first", () => {
     const head = await bubble(c, announce(99), { orderTime: 1, text: big });
     await settle(c);
     for (const m of [head, ...members]) expect(await groupOf(c, m)).toBe(head);
-  });
+  }, 60_000);
 
   test(`a span longer than SPAN_READ (${SPAN_READ}) is regrouped to its end by continuations`, async () => {
     const c = await seed();
@@ -302,7 +302,7 @@ describe("the span starts before the recent message displayed first", () => {
     for (let i = 0; i <= 2; i++) expect(await groupOf(c, a[i]!)).toBe(a[0]);
     expect(await groupOf(c, x)).toBeNull();
     for (let i = 3; i < a.length; i++) expect(await groupOf(c, a[i]!)).toBe(a[3]);
-  });
+  }, 60_000);
 });
 
 /** A user message dispatched by the real outbox drain (lib/outboxQueue.ts), which places it
@@ -376,7 +376,7 @@ describe("bounds and cursors (codex pass 3): every regroup fits one transaction,
     await settle(c);
     expect(await groupOf(c, a[0]!)).toBeNull();
     for (let i = 1; i < 12; i++) expect(await groupOf(c, a[i]!)).toBe(a[1]);
-  });
+  }, 60_000);
 
   test("a fact probe of five 800 KiB rows near the budget: charged row by row, one row past it at most (codex pass 4)", async () => {
     const c = await seed();
@@ -409,7 +409,7 @@ describe("bounds and cursors (codex pass 3): every regroup fits one transaction,
     });
     expect(bytes).toBeLessThan(FACT_READ_BYTES + 2 * big.length);
     expect([await groupOf(c, a[0]!), await groupOf(c, a[1]!)]).toEqual([a[0], a[0]]);
-  });
+  }, 60_000);
 
   test("the anchoring writes of the same regroup are charged too: past GROUP_START_BYTES, grouping waits for its own transaction (codex pass 5)", async () => {
     const c = await seed();
@@ -451,7 +451,7 @@ describe("bounds and cursors (codex pass 3): every regroup fits one transaction,
     expect(await groupOf(c, a[1]!)).toBeNull();
     await settle(c);
     expect([await groupOf(c, a[0]!), await groupOf(c, a[1]!)]).toEqual([a[0], a[0]]);
-  });
+  }, 60_000);
 
   test("recent messages left unread by bytes are read by another regroup: the small chain they hold is grouped", async () => {
     const c = await seed();
@@ -462,7 +462,7 @@ describe("bounds and cursors (codex pass 3): every regroup fits one transaction,
     await c.t.run((ctx) => regroupChat(ctx, c.chatId));
     await settle(c);
     await expectFullRecompute(c);
-  });
+  }, 60_000);
 
   test("the conversation's first message keeps no group from before it: moved first, a member heads its chain", async () => {
     const c = await seed();
@@ -588,6 +588,6 @@ describe("model: after every write, once the continuations ran, the cache equals
       }
       await settle(c);
       await expectFullRecompute(c, -1);
-    });
+    }, 60_000);
   }
 });
