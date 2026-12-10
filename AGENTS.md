@@ -125,6 +125,24 @@ to the fixtures → cover them with unit tests → update the capability manifes
 The frontend is capability-driven, so a missing/older capability degrades the UI
 gracefully rather than breaking it.
 
+## Reference documentation
+
+- [`docs/reference.md`](docs/reference.md) describes what the system does and
+  where each named element lives. **It changes before the code**: describe the
+  intended behaviour there first, then implement it.
+- A new element is declared as a row of its "Reference implementation" table,
+  with `planned` in the last cell until the code exists.
+- The code carries the element's marker in a comment: the word `docref`, a
+  colon, then the identifier from the table (`atrium#<key>`). **Not under
+  `bridge/src`**: the bench attestation hashes those files, so they take an
+  anchor in `docrefs.toml` instead of a comment.
+- Run `python3 tools/docrefs.py sync`, then `python3 tools/docrefs.py check`
+  (Python 3.11+, no dependency) before proposing the change. CI runs the check
+  (`ci.yml` on code changes, `docs.yml` on documentation-only changes).
+- `tools/docrefs.py`, the "Locations" column and `docs/reference-index.json`
+  are generated or vendored: do not edit them by hand. The reference describes
+  the system as it is — it is not a work-tracking document.
+
 ## Git, security, docs
 
 - Git: never commit/push/amend (the maintainer does). Imperative, concise English

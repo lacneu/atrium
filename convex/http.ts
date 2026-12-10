@@ -78,6 +78,7 @@ auth.addHttpRoutes(http);
 // Bridge -> Convex ingest. The bridge worker POSTs normalized OpenClaw events
 // here (Bearer BRIDGE_INGEST_SECRET) and the httpAction runs internal.stream.*.
 // Served at the deployment `.site` origin.
+// docref: atrium#convex.bridge-ingest
 http.route({
   path: "/bridge/ingest",
   method: "POST",
@@ -104,6 +105,8 @@ http.route({
 //
 // D4: this surface can only CHECK permissions; roles/keys/service accounts are
 // managed by admin-only Convex functions (apiKeys.ts), never here.
+//
+// docref: atrium#api.v1-observability
 // ===========================================================================
 
 /** Small JSON helper for the /api/v1 routes. SOC2 CC6.7: responses may carry

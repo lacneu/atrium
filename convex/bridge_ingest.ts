@@ -1053,6 +1053,7 @@ function subAgentRecordArgs(body: Extract<IngestOp, { op: "upsertSubAgent" }>) {
   };
 }
 
+// docref: atrium#convex.bridge-ingest
 export const ingest = httpAction(async (ctx, request) => {
   // Earliest server timestamp (≈ request receipt), captured BEFORE auth/parse so the
   // delivery recorder's `calibrate` op can return a clean clock reference near the

@@ -1,0 +1,65 @@
+name: Docs
+
+# A documentation-only change builds and publishes nothing: `ci.yml` ignores
+# `**.md` and `docs/**`, and `build-and-push.yml` filters them out. This light
+# workflow runs in their place and checks what such a change can break:
+#   - the reference documentation (docs/reference.md) against the markers in the
+#     code and the generated index (tools/docrefs.py, standard library only);
+#   - the bridge tests that READ documentation pages, which `ci.yml` skips when
+#     only those pages change.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/*.md"
+      - "docs/**"
+      - "docrefs.toml"
+      - "tools/docrefs.py"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "**/*.md"
+      - "docs/**"
+      - "docrefs.toml"
+      - "tools/docrefs.py"
+      - ".github/workflows/docs.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reference:
+    name: reference documentation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check reference documentation against the code
+        run: python3 tools/docrefs.py check
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+
+      - name: Install bridge dependencies
+        working-directory: bridge
+        run: npm ci
+
+      # The three suites that read docs/ pages (CONFIGURATION.md,
+      # UPSTREAM_INTERPRETATION.md): a page edited alone must still agree with
+      # the code and fixtures it is checked against.
+      - name: Run the bridge tests that read documentation
+        working-directory: bridge
+        run: >-
+          npx vitest run
+          test/config-reference.test.ts
+          test/upstream-reference.test.ts
+          test/upstream-citations.test.ts

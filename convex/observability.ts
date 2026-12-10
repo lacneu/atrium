@@ -9,6 +9,8 @@
 // latency/principal/roleKey), which contains no PHI, so it is written with
 // `redacted: true`. Raw-content capture is a later increment gated behind the
 // `traces.read.content` permission + an explicit flag.
+//
+// docref: atrium#api.v1-observability
 
 import { v, Infer } from "convex/values";
 import {
