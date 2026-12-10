@@ -1,0 +1,42 @@
+# Reference documentation check (tools/docrefs.py). See docs/reference.md.
+repository = "atrium"
+doc_roots = ["docs"]
+index = "docs/reference-index.json"
+
+# Generated, vendored or binary trees: nothing here declares or marks an element.
+exclude = [
+  "node_modules",
+  "dist",
+  "bridge/dist",
+  "mcp/dist",
+  "convex/_generated",
+  "src/paraglide",
+  "bridge/local-openclaw",
+  "bridge/local-hermes",
+  "bridge/protocol",
+  "bridge/test/fixtures",
+  "docs/assets",
+  "docs/charts",
+  "public",
+  ".convex",
+  ".local",
+]
+
+# Everything under bridge/src is covered by the support digest of the live-bench
+# attestation (bridge/scripts/lib/support-digest.mjs, checked by
+# bridge/test/bench-attestation.test.ts): one added comment line turns the claim
+# on the newest validated gateway version red until a new live run. Those files
+# are therefore linked here and left byte-for-byte untouched.
+[anchors]
+"atrium#bridge.compat-manifest" = ["bridge/src/compat.ts"]
+"atrium#bridge.openclaw-normalizer" = [
+  "bridge/src/providers/openclaw/normalizer.ts",
+  "bridge/src/providers/openclaw/run-manager.ts",
+]
+"atrium#bridge.protocol-drift" = ["bridge/src/providers/openclaw/protocol-drift.ts"]
+"atrium#bridge.hermes-provider" = [
+  "bridge/src/providers/hermes/client.ts",
+  "bridge/src/providers/hermes/ws-client.ts",
+  "bridge/src/providers/hermes/sse.ts",
+]
+"atrium#bridge.provenance" = ["bridge/src/core/provenance.ts"]

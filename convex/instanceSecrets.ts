@@ -6,6 +6,8 @@
 // requireAdmin + upsert + audit in ONE transaction. The plaintext NEVER reaches
 // the db; the ciphertext is NEVER returned to the browser — only the bridge
 // fetches the decrypted form server-side (a later step).
+//
+// docref: atrium#convex.instance-secrets
 
 import { v } from "convex/values";
 import {

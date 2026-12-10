@@ -1,0 +1,113 @@
+{
+  "schema": 1,
+  "repository": "atrium",
+  "elements": [
+    {
+      "id": "atrium#api.v1-observability",
+      "title": "Key-authenticated, metadata-only observation API and its access record",
+      "document": "docs/reference.md",
+      "status": "implemented",
+      "locations": [
+        "convex/http.ts",
+        "convex/observability.ts"
+      ],
+      "composed_of": []
+    },
+    {
+      "id": "atrium#bridge.compat-manifest",
+      "title": "Capabilities and supported version range each bridge declares, and their validation on the backend",
+      "document": "docs/reference.md",
+      "status": "implemented",
+      "locations": [
+        "bridge/src/compat.ts",
+        "convex/lib/compat.ts"
+      ],
+      "composed_of": []
+    },
+    {
+      "id": "atrium#bridge.hermes-provider",
+      "title": "Hermes adapter: request transport, streaming transport, event-stream parsing",
+      "document": "docs/reference.md",
+      "status": "implemented",
+      "locations": [
+        "bridge/src/providers/hermes/client.ts",
+        "bridge/src/providers/hermes/sse.ts",
+        "bridge/src/providers/hermes/ws-client.ts"
+      ],
+      "composed_of": []
+    },
+    {
+      "id": "atrium#bridge.openclaw-normalizer",
+      "title": "Turning OpenClaw events into the stable event stream, and keeping one user turn coherent across runs",
+      "document": "docs/reference.md",
+      "status": "implemented",
+      "locations": [
+        "bridge/src/providers/openclaw/normalizer.ts",
+        "bridge/src/providers/openclaw/run-manager.ts"
+      ],
+      "composed_of": []
+    },
+    {
+      "id": "atrium#bridge.protocol-drift",
+      "title": "Observe-only detection of gateway messages that differ from the recorded description",
+      "document": "docs/reference.md",
+      "status": "implemented",
+      "locations": [
+        "bridge/src/providers/openclaw/protocol-drift.ts"
+      ],
+      "composed_of": []
+    },
+    {
+      "id": "atrium#bridge.provenance",
+      "title": "Validation of the source reports a gateway plugin emits for a reply",
+      "document": "docs/reference.md",
+      "status": "implemented",
+      "locations": [
+        "bridge/src/core/provenance.ts"
+      ],
+      "composed_of": []
+    },
+    {
+      "id": "atrium#convex.bridge-ingest",
+      "title": "Entry point where a bridge posts normalized events to the backend",
+      "document": "docs/reference.md",
+      "status": "implemented",
+      "locations": [
+        "convex/bridge_ingest.ts",
+        "convex/http.ts"
+      ],
+      "composed_of": []
+    },
+    {
+      "id": "atrium#convex.instance-secrets",
+      "title": "Encrypted storage of the gateway credentials of each instance",
+      "document": "docs/reference.md",
+      "status": "implemented",
+      "locations": [
+        "convex/instanceSecrets.ts"
+      ],
+      "composed_of": []
+    },
+    {
+      "id": "atrium#convex.rehydration",
+      "title": "Restoring context for a fresh gateway session: rolling summary and verbatim tail",
+      "document": "docs/reference.md",
+      "status": "implemented",
+      "locations": [
+        "convex/chatSummaries.ts",
+        "convex/lib/rehydration.ts"
+      ],
+      "composed_of": []
+    },
+    {
+      "id": "atrium#mcp.observability-tools",
+      "title": "Tools that expose the observation API to agents and command lines",
+      "document": "docs/reference.md",
+      "status": "implemented",
+      "locations": [
+        "mcp/src/tools.ts"
+      ],
+      "composed_of": []
+    }
+  ]
+}

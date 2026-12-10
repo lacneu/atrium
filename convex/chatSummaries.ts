@@ -18,6 +18,8 @@
 //
 // Every path is best-effort: a summarize failure NEVER affects a user turn —
 // rehydration just keeps composing from the last good summary (or none).
+//
+// docref: atrium#convex.rehydration
 
 import { v } from "convex/values";
 import {

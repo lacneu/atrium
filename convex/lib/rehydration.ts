@@ -11,6 +11,8 @@ import { BASE_LOCALE, type Locale } from "./locales";
 // Fallback ladder (the composer NEVER blocks and never degrades below the legacy
 // verbatim behavior): no summary -> verbatim + honest omission marker; summary
 // lagging -> summary + gap marker + verbatim; summary present + tail fits -> both.
+//
+// docref: atrium#convex.rehydration
 
 /** Hard ceiling on the composed history, whatever the model window says. Without it a
  *  200k-token window re-ingests ~300k chars of raw history on EVERY cold start (daily

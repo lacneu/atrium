@@ -8,6 +8,8 @@
  *
  * Server-side `requirePermission` enforces the key's scope, so a tool call to a
  * route the key lacks permission for naturally returns 403.
+ *
+ * docref: atrium#mcp.observability-tools
  */
 
 import { z } from "zod";

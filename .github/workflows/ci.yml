@@ -141,6 +141,18 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  # The reference documentation names code locations (docs/reference.md); a code
+  # change that moves or drops a marker must fail here, not on the next docs PR.
+  # Documentation-only changes skip this workflow and run docs.yml instead.
+  reference:
+    name: reference documentation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Check reference documentation against the code
+        run: python3 tools/docrefs.py check
+
   bridge-image:
     name: bridge image supply chain
     runs-on: ubuntu-24.04

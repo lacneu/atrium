@@ -48,8 +48,10 @@ jobs:
           # acts as an AND-condition ("changed AND not under bridge/deploy/...").
           # The leading `**` guarantees one positive pattern. `.github/**` is
           # deliberately NOT excluded: a workflow build-step change alters the
-          # image and MUST rebuild it. The bridge filter is a single pattern, so
-          # every-of-one == some-of-one (unchanged).
+          # image and MUST rebuild it. The bridge filter follows the same logic:
+          # under `every`, "changed under bridge/ AND not a Markdown file" — the
+          # bridge image copies package*.json, tsconfig*.json and src/ only
+          # (bridge/Dockerfile), so a bridge/**/*.md edit cannot change it.
           predicate-quantifier: 'every'
           filters: |
             webchat:
@@ -61,6 +63,7 @@ jobs:
               - '!**/*.md'
             bridge:
               - 'bridge/**'
+              - '!bridge/**/*.md'
 
   webchat:
     needs: changes

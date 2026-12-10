@@ -944,6 +944,7 @@ export function foldProtocolInfo(
   return acc === null ? null : boundProtocolInfo(acc);
 }
 
+// docref: atrium#bridge.compat-manifest
 export function normalizeCapabilitiesBody(
   raw: unknown,
   servedInstance?: string | null,

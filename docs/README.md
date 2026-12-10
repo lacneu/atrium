@@ -26,6 +26,7 @@ to do — each one is ordered, and the first entry is the one to read first.
 | Read | For |
 |---|---|
 | **[DEVELOPMENT.md](DEVELOPMENT.md)** — start here | The local workflow: the app (React + Convex) and the bridge, tests, what you need running for each. |
+| [reference.md](reference.md) | The implementation reference: what Atrium does in plain words, then a table of its named elements and where each one lives in the code. Kept consistent with the code by `tools/docrefs.py`. |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Components, data flow and auth — and the central problem the design exists to solve: keeping **one user turn** coherent when a gateway fans it into many runs, tool output, media, compaction restarts and post-reconnect arrivals. |
 | [BRIDGE_PROTOCOL.md](BRIDGE_PROTOCOL.md) | The bridge's two seams: Convex → bridge (outbound operations) and bridge → Convex (ingest). Read this before changing anything that crosses them. |
 | [`AGENTS.md`](../AGENTS.md) | Contributor and AI-agent guide: repo map, commands, invariants, the live-vs-unit testing philosophy, git and security rules. |
