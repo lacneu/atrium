@@ -40,3 +40,5 @@ exclude = [
   "bridge/src/providers/hermes/sse.ts",
 ]
 "atrium#bridge.provenance" = ["bridge/src/core/provenance.ts"]
+
+"atrium#ci.independent-reviews" = [".github/workflows/independent-reviews.yml", ".github/workflows/public-review.yml", ".github/actions/public-review/client.mjs", ".github/actions/public-review/endpoint.json", ".github/actions/public-review/contract.json"]

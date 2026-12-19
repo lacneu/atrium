@@ -1,0 +1,56 @@
+name: Public independent reviews
+"on":
+  workflow_call:
+permissions: {}
+jobs:
+  plan:
+    if: >-
+      github.repository == 'lacneu/atrium' &&
+      github.event_name == 'pull_request' &&
+      github.event.repository.private == false &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.base.repo.id == github.event.repository.id
+    # This is the bootstrap of the central public Plan, never a business job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    outputs:
+      routes: ${{ steps.place.outputs.routes }}
+    steps:
+      - id: place
+        continue-on-error: true
+        uses: lacneu/atrium/.github/actions/public-review@main
+        with:
+          mode: plan
+  adversarial:
+    name: Adversarial review
+    needs: plan
+    if: ${{ needs.plan.outputs.routes != '' }}
+    runs-on: ${{ fromJSON(fromJSON(needs.plan.outputs.routes)[0].selectors[format('{0}/{1}', github.run_id, github.run_attempt)]) }}
+    timeout-minutes: 25
+    continue-on-error: true
+    permissions:
+      id-token: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: lacneu/atrium/.github/actions/public-review@main
+        with:
+          mode: adversarial
+  coherence:
+    name: Reference consistency review
+    needs: plan
+    if: ${{ needs.plan.outputs.routes != '' }}
+    runs-on: ${{ fromJSON(fromJSON(needs.plan.outputs.routes)[1].selectors[format('{0}/{1}', github.run_id, github.run_attempt)]) }}
+    timeout-minutes: 25
+    continue-on-error: true
+    permissions:
+      id-token: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: lacneu/atrium/.github/actions/public-review@main
+        with:
+          mode: coherence

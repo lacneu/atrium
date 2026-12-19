@@ -1,0 +1,21 @@
+name: Independent reviews
+"on":
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions: {}
+concurrency:
+  group: independent-reviews-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  reviews:
+    if: >-
+      github.repository == 'lacneu/atrium' &&
+      github.event.repository.private == false &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.base.repo.id == github.event.repository.id
+    permissions:
+      id-token: write
+      pull-requests: write
+      statuses: write
+    uses: lacneu/atrium/.github/workflows/public-review.yml@main
