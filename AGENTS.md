@@ -165,3 +165,15 @@ Convex agent skills for common tasks can be installed by running
 `npx convex ai-files install`.
 
 <!-- convex-ai-end -->
+
+## Independent pull request reviews
+
+- Read existing code-review and reference-consistency comments and open
+  conversations before changing a PR branch, and again before proposing merge.
+- Address validated material findings, rerun the applicable checks, and reply
+  with the correction and verification evidence. Explain disputed findings with
+  evidence and seek a review decision. Resolve threads only after documented
+  treatment or explicit agreement, never automatically on a new commit.
+- Where automated reviews have been enabled, wait for fresh review publications
+  and required conversation resolution. Minor editorial suggestions are advisory.
+  Never expose secrets or grant untrusted fork code privileged reviewer access.
