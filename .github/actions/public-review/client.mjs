@@ -96,11 +96,11 @@ export async function publish(api,identity,obtain) {
   let complete=report.decision!=='reviewer_unavailable';const fingerprints=[];
   const unresolved=async id=>{
     let after=null;
-    const query='query($after:String){repository(owner:"lacneu",name:"atrium"){pullRequest(number:'+identity.pr+'){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{isResolved comments(first:1){nodes{body author{login}}}}}}}}';
+    const query='query($after:String){repository(owner:"lacneu",name:"atrium"){pullRequest(number:'+identity.pr+'){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{isResolved comments(first:1){nodes{body author{__typename login}}}}}}}}';
     for(let page=0;page<20;page++){
       const result=await api('/graphql','POST',{query,variables:{after}});const threads=result.data?.repository?.pullRequest?.reviewThreads;
       if(result.errors||!threads)throw Error('Review threads unavailable');
-      if(threads.nodes.some(t=>!t.isResolved&&t.comments.nodes.some(c=>c.author?.login===bot&&c.body.includes(`lacneu-codex-finding:v1:${identity.mode}:`)&&c.body.includes(`:${id} -->`))))return true;
+      if(threads.nodes.some(t=>!t.isResolved&&t.comments.nodes.some(c=>c.author?.__typename==='Bot'&&c.author.login==='github-actions'&&c.body.includes(`lacneu-codex-finding:v1:${identity.mode}:`)&&c.body.includes(`:${id} -->`))))return true;
       if(!threads.pageInfo.hasNextPage)return false;after=threads.pageInfo.endCursor;
     }throw Error('Review history exceeds bounds');
   };

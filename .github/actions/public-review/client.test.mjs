@@ -29,12 +29,13 @@ test('report must bind exact mode and revision, and findings consistency',()=>{
 });
 function fixture() {
   const user={login:'github-actions[bot]',type:'Bot'};
-  const state={reviews:[],comments:[],statuses:[],stale:false,failSummary:false,failLine:false};
+  const state={reviews:[],comments:[],statuses:[],stale:false,failSummary:false,failLine:false,head:identity.head,merge:identity.merge};
   const api=async(path,method,data)=>{
-    if(path.endsWith('/pulls/7'))return{state:'open',head:{sha:state.stale?'d'.repeat(40):identity.head,repo},base:{sha:identity.baseTip,repo},merge_commit_sha:identity.merge};
+    if(path.endsWith('/pulls/7'))return{state:'open',head:{sha:state.stale?'d'.repeat(40):state.head,repo},base:{sha:identity.baseTip,repo},merge_commit_sha:state.merge};
     if(path.includes('/reviews?'))return state.reviews;
     if(path.includes('/comments?'))return state.comments;
     if(path.includes('/statuses/')){state.statuses.push(data);return{};}
+    if(path==='/graphql')return {data:{repository:{pullRequest:{reviewThreads:{pageInfo:{hasNextPage:false},nodes:state.comments.map(row=>({isResolved:row.resolved===true,comments:{nodes:[{body:row.body,author:{__typename:'Bot',login:'github-actions'}}]}}))}}}}};
     if(path.endsWith('/comments')){if(state.failLine&&data.line){const err=Error('bad line');err.status=422;throw err;}state.comments.push({...data,user});return{};}
     if(path.endsWith('/reviews')&&method==='POST'){if(state.failSummary)throw Error('unavailable');state.reviews.push({...data,user,id:state.reviews.length+1});return{};}
     if(path.includes('/reviews/')&&method==='PUT'){state.reviews[Number(path.split('/').at(-1))-1].body=data.body;return{};}
@@ -61,4 +62,19 @@ test('unavailable remains pending; a failed summary cannot attest publication',a
 test('public-only contract projection matches the agreed version',()=>{
   const bytes=readFileSync(new URL('./contract.json',import.meta.url));
   assert.equal(createHash('sha256').update(bytes).digest('hex'),'d9def9a8914d1bb85d0937bffbac60f6cdedd80ba09721607227d482e60c5828');
+});
+
+
+test('public publication reuses an unresolved bot thread across heads',async()=>{
+  const {state,api}=fixture();
+  await publish(api,identity,async()=>report('findings',[finding]));
+  const next={...identity,head:'d'.repeat(40),merge:'e'.repeat(40)};
+  state.head=next.head;state.merge=next.merge;
+  await publish(api,next,async()=>({...report('findings',[finding]),...next}));
+  assert.equal(state.comments.length,1);assert.equal(state.statuses.at(-1).state,'success');
+  state.comments[0].resolved=true;
+  const later={...next,head:'f'.repeat(40),merge:'1'.repeat(40)};
+  state.head=later.head;state.merge=later.merge;
+  await publish(api,later,async()=>({...report('findings',[finding]),...later}));
+  assert.equal(state.comments.length,2);assert.equal(state.statuses.at(-1).state,'success');
 });
