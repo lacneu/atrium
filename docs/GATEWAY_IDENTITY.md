@@ -135,7 +135,7 @@ per instance, shown only under trusted proxy:
 | **Email address** | the verified address | a proxy in front of the same gateway injects the address too |
 
 Per instance because a community's deployments are not alike: the NAS gateway
-behind nothing and the VPS gateway behind Authelia are two instances of one
+behind nothing and the VPS gateway behind the platform identity provider (Keycloak 26 / `oauth2-proxy` target; Authelia Rust during coexistence until `ID-T-012`) are two instances of one
 Atrium, and each states its own answer.
 
 **A conversation does not move when this changes.** The gateway session key is

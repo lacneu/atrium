@@ -19,7 +19,7 @@ credentials exist, and an instance's authentication mode defaults to a shared to
 
 | Piece | Answers | To whom |
 |---|---|---|
-| Identity provider (Authelia, Keycloak, Authentik, Zitadel) | who is this person | Atrium, over OIDC |
+| Identity provider (Keycloak 26 target, Authelia, Authentik, Zitadel) | who is this person | Atrium, over OIDC |
 | Atrium bridge | who is this conversation for | the gateway, in a header |
 | Gateway | what may that person's session see | itself |
 
@@ -59,8 +59,8 @@ Two mistakes cost an afternoon each:
   the **UserInfo** endpoint, so a minimal ID token is fine.
 
 The provider id in that URI is `authelia` whatever the product actually is — it is
-the id Atrium registers, not a brand name. Keycloak, Authentik and Zitadel use the
-same entry.
+the id Atrium registers, not a brand name. Keycloak 26 (Lacneu target per `ADR-2026-046`), Authentik and Zitadel use the
+same entry. Note: when migrating from Authelia Rust to Keycloak 26, keep `AUTH_AUTHELIA_ISSUER` exact (issuer is part of the permanent account key) and avoid mixing both issuers without explicit account migration.
 
 ### 1.2 Forward-auth in front of the gateway
 
