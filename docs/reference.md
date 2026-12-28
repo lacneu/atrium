@@ -89,10 +89,29 @@ Atrium provides:
 
 Atrium runs on a self-hosted Convex backend.
 
+### Independent pull request reviews (planned activation)
+
+An internal pull request to the default branch receives two independent
+reviews whenever its head changes. One examines correctness and security;
+the other compares material behavior with the functional reference. Planned
+features and minor improvements are documented without opening mandatory
+conversations. Material findings open actionable review conversations;
+publication and resolution are required for merge after qualification. The
+functional CI remains independent.
+
+The public review caller runs on standard GitHub-hosted machines selected
+by the maintainer's central planning service. It sends only the PR identity
+and revision over GitHub OIDC. It does not check out or execute the PR, and
+the service independently retrieves the exact public source. The caller
+uses its short-lived repository token only to publish the reviews and
+publication statuses. External forks are ineligible. The public protocol is a verified projection of the maintainer’s central protocol.
+The service address and admission are intentionally unset pending qualification.
+
 ## Reference implementation
 
 | Identifier | Element | Locations |
 | --- | --- | --- |
+| `atrium#ci.independent-reviews` | Public PR review caller and publication contract | `.github/actions/public-review/client.mjs`, `.github/actions/public-review/contract.json`, `.github/actions/public-review/endpoint.json`, `.github/workflows/independent-reviews.yml`, `.github/workflows/public-review.yml` |
 | `atrium#bridge.compat-manifest` | Capabilities and supported version range each bridge declares, and their validation on the backend | `bridge/src/compat.ts`, `convex/lib/compat.ts` |
 | `atrium#bridge.openclaw-normalizer` | Turning OpenClaw events into the stable event stream, and keeping one user turn coherent across runs | `bridge/src/providers/openclaw/normalizer.ts`, `bridge/src/providers/openclaw/run-manager.ts` |
 | `atrium#bridge.protocol-drift` | Observe-only detection of gateway messages that differ from the recorded description | `bridge/src/providers/openclaw/protocol-drift.ts` |

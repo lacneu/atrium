@@ -68,6 +68,20 @@
       "composed_of": []
     },
     {
+      "id": "atrium#ci.independent-reviews",
+      "title": "Public PR review caller and publication contract",
+      "document": "docs/reference.md",
+      "status": "implemented",
+      "locations": [
+        ".github/actions/public-review/client.mjs",
+        ".github/actions/public-review/contract.json",
+        ".github/actions/public-review/endpoint.json",
+        ".github/workflows/independent-reviews.yml",
+        ".github/workflows/public-review.yml"
+      ],
+      "composed_of": []
+    },
+    {
       "id": "atrium#convex.bridge-ingest",
       "title": "Entry point where a bridge posts normalized events to the backend",
       "document": "docs/reference.md",

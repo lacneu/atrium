@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "repository": "lacneu/atrium",
+  "repository_id": 1269494089,
+  "audience": "lacneu-codex-review",
+  "root_workflow": ".github/workflows/independent-reviews.yml",
+  "reusable_workflow": ".github/workflows/public-review.yml",
+  "standard_runner": "ubuntu-24.04",
+  "requirements": [
+    {"environment": "linux-user", "timeout_minutes": 25},
+    {"environment": "linux-user", "timeout_minutes": 25}
+  ],
+  "contexts": {
+    "adversarial": "lacneu/review/adversarial-published",
+    "coherence": "lacneu/review/reference-published"
+  }
+}

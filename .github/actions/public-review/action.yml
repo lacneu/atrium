@@ -1,0 +1,18 @@
+name: Public review protocol client
+description: Request public placement or publish an independent review
+inputs:
+  mode:
+    description: plan, adversarial or coherence
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PUBLIC_REVIEW_MODE: ${{ inputs.mode }}
+        PUBLIC_REVIEW_GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        if [ "$PUBLIC_REVIEW_MODE" = plan ]; then
+          node --test "$GITHUB_ACTION_PATH/client.test.mjs"
+        fi
+        node "$GITHUB_ACTION_PATH/client.mjs"
